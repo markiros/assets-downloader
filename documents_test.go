@@ -19,12 +19,11 @@ func documentFixture(t *testing.T, ext string) string {
 }
 
 func TestExplicitlyAllowedPDFIsPublishedFromOctetStream(t *testing.T) {
-	checkDocumentDownload(t, "pdf", "application/pdf")
+	checkDocumentDownload(t, "pdf", "application/pdf", documentFixture(t, "pdf"))
 }
 
-func checkDocumentDownload(t *testing.T, ext, mediaType string) {
+func checkDocumentDownload(t *testing.T, ext, mediaType, data string) {
 	t.Helper()
-	data := documentFixture(t, ext)
 	srv, upload := newTestSite(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		fmt.Fprint(w, data)
@@ -59,7 +58,9 @@ func TestExplicitlyAllowedOfficeFormatsArePublishedFromOctetStream(t *testing.T)
 		"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 		"pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 	} {
-		t.Run(ext, func(t *testing.T) { checkDocumentDownload(t, ext, mediaType) })
+		t.Run(ext, func(t *testing.T) {
+			checkDocumentDownload(t, ext, mediaType, documentFixture(t, ext))
+		})
 	}
 }
 
@@ -86,7 +87,7 @@ func TestDocumentsRejectContentSubstitutionWithoutPublishing(t *testing.T) {
 			if res.Code != http.StatusBadGateway {
 				t.Fatalf("GET: got %d, want 502", res.Code)
 			}
-			assertNoUpload(t, upload)
+			assertEntryCount(t, filepath.Dir(upload), 1)
 		})
 	}
 }
@@ -101,7 +102,7 @@ func TestDocumentsRequireExplicitPermissionAndExecutablesAreDenied(t *testing.T)
 			t.Errorf("%s: got %d, want 404", ext, res.Code)
 		}
 	}
-	assertNoUpload(t, upload)
+	assertEntryCount(t, filepath.Dir(upload), 1)
 }
 
 func TestExecutableHeaderRenamedToDocumentIsRejected(t *testing.T) {
@@ -113,7 +114,7 @@ func TestExecutableHeaderRenamedToDocumentIsRejected(t *testing.T) {
 	if res.Code != http.StatusBadGateway {
 		t.Fatalf("GET: got %d, want 502", res.Code)
 	}
-	assertNoUpload(t, upload)
+	assertEntryCount(t, filepath.Dir(upload), 1)
 }
 
 func TestDocumentHeadChecksMetadataWithoutCreatingCopy(t *testing.T) {
@@ -144,7 +145,7 @@ func TestDocumentHeadChecksMetadataWithoutCreatingCopy(t *testing.T) {
 				res.Header().Get("Content-Length") != tc.length || res.Header().Get("ETag") != `"v1"`) {
 				t.Fatalf("HEAD: unexpected headers %v", res.Header())
 			}
-			assertNoUpload(t, upload)
+			assertEntryCount(t, filepath.Dir(upload), 1)
 		})
 	}
 }
@@ -157,4 +158,37 @@ func TestNginxIncludesExplicitDocumentExtensions(t *testing.T) {
 	if !strings.Contains(got, `\.(pdf|docx|xls)$`) {
 		t.Fatalf("nginx extensions: %s", got)
 	}
+}
+
+func TestMissingOrInterruptedDocumentLeavesNoFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		origin http.HandlerFunc
+	}{
+		{"missing", http.StatusNotFound, http.NotFound},
+		{"interrupted", http.StatusBadGateway, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/pdf")
+			w.Header().Set("Content-Length", "1024")
+			fmt.Fprint(w, "%PDF-1.4\n")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, upload := newTestSite(t, tc.origin, "", "    extensions: [pdf]\n")
+			res := serveTestRequest(srv.Handler, http.MethodGet, "/upload/sample.pdf")
+			if res.Code != tc.status {
+				t.Fatalf("GET: got %d, want %d", res.Code, tc.status)
+			}
+			assertEntryCount(t, filepath.Dir(upload), 1)
+		})
+	}
+}
+
+func TestOpenXMLAcceptsEncodedPartWithCaseInsensitiveReferencesAndUTF16(t *testing.T) {
+	fixture := filepath.Join("tests", "fixtures", "documents", "encoded-part.docx")
+	data, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDocumentDownload(t, "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", string(data))
 }

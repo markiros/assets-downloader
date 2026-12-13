@@ -2,8 +2,10 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"encoding/binary"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/url"
@@ -11,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/richardlehane/mscfb"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 func matchesBinaryOffice(ext string, r io.ReaderAt, size int64) bool {
@@ -87,10 +91,15 @@ func matchesOpenXML(ext string, r io.ReaderAt, size int64) bool {
 	}
 	parts := make(map[string]*zip.File)
 	for _, part := range pkg.File {
-		if parts[part.Name] != nil {
+		name, err := url.PathUnescape(part.Name)
+		if err != nil {
 			return false
 		}
-		parts[part.Name] = part
+		name = foldOfficePartName(name)
+		if parts[name] != nil {
+			return false
+		}
+		parts[name] = part
 	}
 
 	mainPart := officeMainPart(parts["_rels/.rels"])
@@ -99,7 +108,7 @@ func matchesOpenXML(ext string, r io.ReaderAt, size int64) bool {
 	}
 
 	want := openXMLMainParts[ext]
-	if officePartContentType(parts["[Content_Types].xml"], mainPart) != "application/vnd.openxmlformats-officedocument."+want.contentType+".main+xml" {
+	if officePartContentType(parts["[content_types].xml"], mainPart) != "application/vnd.openxmlformats-officedocument."+want.contentType+".main+xml" {
 		return false
 	}
 	return matchesOfficePartRoot(parts[mainPart], want.root, want.namespace)
@@ -111,7 +120,7 @@ func matchesOfficePartRoot(part *zip.File, name, namespace string) bool {
 		return false
 	}
 	defer input.Close()
-	dec := xml.NewDecoder(io.LimitReader(input, 1<<20))
+	dec := officeXMLDecoder(io.LimitReader(input, 1<<20))
 	for {
 		token, err := dec.Token()
 		if err != nil {
@@ -149,7 +158,7 @@ func officeMainPart(part *zip.File) string {
 			target.RawQuery != "" || target.ForceQuery {
 			return ""
 		}
-		mainPart = path.Clean(strings.TrimPrefix(target.Path, "/"))
+		mainPart = foldOfficePartName(path.Clean(strings.TrimPrefix(target.Path, "/")))
 		if mainPart == "." || !fs.ValidPath(mainPart) || strings.Contains(mainPart, "\\") {
 			return ""
 		}
@@ -176,7 +185,7 @@ func officePartContentType(part *zip.File, mainPart string) string {
 	var overridden bool
 	for _, override := range types.Overrides {
 		name, err := url.PathUnescape(override.PartName)
-		if err == nil && name == "/"+mainPart {
+		if err == nil && foldOfficePartName(name) == "/"+mainPart {
 			if overridden {
 				return ""
 			}
@@ -207,7 +216,7 @@ func decodeOfficeMetadata(part *zip.File, output any) bool {
 	}
 	defer input.Close()
 	bounded := &io.LimitedReader{R: input, N: maxMetadata + 1}
-	dec := xml.NewDecoder(bounded)
+	dec := officeXMLDecoder(bounded)
 	if err := dec.Decode(output); err != nil {
 		return false
 	}
@@ -226,4 +235,39 @@ func decodeOfficeMetadata(part *zip.File, output any) bool {
 			return false
 		}
 	}
+}
+
+// OPC compares part names case-insensitively for ASCII letters only.
+func foldOfficePartName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, name)
+}
+
+func officeXMLDecoder(input io.Reader) *xml.Decoder {
+	buffer := bufio.NewReader(input)
+	bom, _ := buffer.Peek(2)
+	var order unicode.Endianness
+	var label string
+	switch string(bom) {
+	case "\xff\xfe":
+		order, label = unicode.LittleEndian, "utf-16le"
+	case "\xfe\xff":
+		order, label = unicode.BigEndian, "utf-16be"
+	default:
+		return xml.NewDecoder(buffer)
+	}
+
+	decoded := transform.NewReader(buffer, unicode.UTF16(order, unicode.ExpectBOM).NewDecoder())
+	dec := xml.NewDecoder(decoded)
+	dec.CharsetReader = func(charset string, r io.Reader) (io.Reader, error) {
+		if strings.EqualFold(charset, "utf-16") || strings.EqualFold(charset, label) {
+			return r, nil
+		}
+		return nil, fmt.Errorf("XML encoding %q conflicts with the UTF-16 byte order mark", charset)
+	}
+	return dec
 }
