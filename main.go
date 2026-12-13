@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 )
 
 var version = "dev"
@@ -66,11 +69,16 @@ func execute(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer cfg.close()
 	cfg.warnSharedDirectories(errOut)
 	if args[0] == "serve" {
-		return newServer(cfg, nil).ListenAndServe()
+		ln, err := net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			cfg.close()
+			return err
+		}
+		return serveConfig(context.Background(), *file, cfg, ln, errOut, time.Second)
 	}
+	defer cfg.close()
 	if args[0] == "validate" {
 		fmt.Fprintf(out, "Configuration valid. Sites: %d\n", len(cfg.Sites))
 		return nil

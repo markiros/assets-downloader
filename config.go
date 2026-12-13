@@ -17,6 +17,7 @@ import (
 )
 
 type Config struct {
+	files          []configFile
 	Listen         string
 	Sites          map[string]Site
 	ConnectTimeout time.Duration `yaml:"connect_timeout"`
@@ -41,13 +42,37 @@ type Site struct {
 	Auth                 *struct{ Username, Password string }
 }
 
-func decodeFile[T any](file string, target *T) error {
-	f, err := os.Open(file)
-	if err != nil {
-		return err
+type configFile struct{ name, data string }
+
+func readConfigFiles(file string) ([]configFile, error) {
+	names := []string{file}
+	dir := filepath.Join(filepath.Dir(file), "sites.d")
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
-	defer f.Close()
-	dec := yaml.NewDecoder(f)
+	for _, entry := range entries {
+		ext := filepath.Ext(entry.Name())
+		if entry.IsDir() || (ext != ".yaml" && ext != ".yml") {
+			continue
+		}
+
+		names = append(names, filepath.Join(dir, entry.Name()))
+	}
+	files := make([]configFile, 0, len(names))
+	for _, name := range names {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, configFile{name, string(data)})
+	}
+	return files, nil
+}
+
+func decodeFile[T any](input configFile, target *T) error {
+	file := input.name
+	dec := yaml.NewDecoder(strings.NewReader(input.data))
 	dec.KnownFields(true)
 	// YAML type errors may quote secret values.
 	if err := dec.Decode(&target); err != nil || target == nil {
@@ -60,8 +85,16 @@ func decodeFile[T any](file string, target *T) error {
 }
 
 func loadConfig(file string) (Config, error) {
-	cfg := Config{Listen: "127.0.0.1:8090", Sites: map[string]Site{}, ConnectTimeout: 5 * time.Second, Timeout: 30 * time.Second, MaxBytes: 50 << 20, Concurrency: 10, Retries: 1, NotFoundTTL: 5 * time.Minute, LogLevel: "info", LogFormat: "text"}
-	if err := decodeFile(file, &cfg); err != nil {
+	files, err := readConfigFiles(file)
+	if err != nil {
+		return Config{}, err
+	}
+	return parseConfig(files)
+}
+
+func parseConfig(files []configFile) (Config, error) {
+	cfg := Config{files: files, Listen: "127.0.0.1:8090", Sites: map[string]Site{}, ConnectTimeout: 5 * time.Second, Timeout: 30 * time.Second, MaxBytes: 50 << 20, Concurrency: 10, Retries: 1, NotFoundTTL: 5 * time.Minute, LogLevel: "info", LogFormat: "text"}
+	if err := decodeFile(files[0], &cfg); err != nil {
 		return Config{}, err
 	}
 	addr, err := netip.ParseAddrPort(cfg.Listen)
@@ -79,19 +112,10 @@ func loadConfig(file string) (Config, error) {
 	if cfg.LogFormat != "text" && cfg.LogFormat != "json" {
 		return Config{}, errors.New("invalid log_format")
 	}
-	dir := filepath.Join(filepath.Dir(file), "sites.d")
-	entries, err := os.ReadDir(dir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return Config{}, err
-	}
-	for _, entry := range entries {
-		ext := filepath.Ext(entry.Name())
-		if entry.IsDir() || (ext != ".yaml" && ext != ".yml") {
-			continue
-		}
+	for _, partFile := range files[1:] {
 		var part struct{ Sites map[string]Site }
-		name := filepath.Join(dir, entry.Name())
-		if err := decodeFile(name, &part); err != nil {
+		name := partFile.name
+		if err := decodeFile(partFile, &part); err != nil {
 			return Config{}, err
 		}
 		if part.Sites == nil {

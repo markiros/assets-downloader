@@ -14,12 +14,20 @@ import (
 	"time"
 )
 
+func sourceTransport(cfg Config) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = (&net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext
+	return tr
+}
+
 func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 	if transport == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.DialContext = (&net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext
-		transport = tr
+		transport = sourceTransport(cfg)
 	}
+	return httpServer(cfg.Listen, downloadHandler(cfg, transport))
+}
+
+func downloadHandler(cfg Config, transport http.RoundTripper) http.Handler {
 	clients := make(map[string]*http.Client)
 	pool := newDownloads(cfg)
 	aliases := make(map[string]string)
@@ -29,7 +37,7 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 			aliases[alias] = name
 		}
 	}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -79,8 +87,11 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.Write(data)
 	})
+}
+
+func httpServer(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
-		Addr:                         cfg.Listen,
+		Addr:                         addr,
 		Handler:                      handler,
 		DisableGeneralOptionsHandler: true,
 		ReadHeaderTimeout:            5 * time.Second,
