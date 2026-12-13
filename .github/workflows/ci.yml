@@ -30,3 +30,9 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           sudo systemctl start "user@$(id -u).service"
           go test -count=1 -v -run '^TestServiceBinaryUsesIsolatedName$'
+      - name: Upload verified binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: assets-downloader
+          path: dist/assets-downloader-*
+          if-no-files-found: error

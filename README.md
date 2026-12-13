@@ -1,7 +1,35 @@
 # assets-downloader
 
 Утилита для загрузки недостающих ресурсов локального сайта по запросу nginx.
+## Установка без Go
 
+Войдите в GitHub, откройте успешный запуск [Go CI для main](https://github.com/markiros/assets-downloader/actions/workflows/ci.yml?query=branch%3Amain)
+и скачайте архив `assets-downloader` из раздела Artifacts. Распакуйте его.
+Команда `uname -sm` поможет выбрать файл.
+
+| Система и процессор | Файл |
+| --- | --- |
+| macOS Intel (Darwin x86_64) | `assets-downloader-darwin-amd64` |
+| macOS Apple Silicon (Darwin arm64) | `assets-downloader-darwin-arm64` |
+| Linux x86_64 | `assets-downloader-linux-amd64` |
+| Linux aarch64 | `assets-downloader-linux-arm64` |
+
+В каталоге распакованного архива подставьте имя своего файла.
+При обновлении пропустите `init`, чтобы использовать прежние настройки.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+app="$HOME/.local/bin/assets-downloader"
+install -m 755 assets-downloader-darwin-arm64 "$app"
+"$app" version
+"$app" init
+"$app" validate
+```
+
+[Добавьте сайт](#добавление-сайта) в `~/.config/assets-downloader/sites.d/`.
+В примерах с временным каталогом замените `"$work/assets-downloader"` на
+`"$app"` и уберите `--config "$work/config.yaml"`. Для файла nginx выберите
+постоянный путь вместо `"$work/assets.conf"`.
 
 ## Быстрый старт
 
@@ -83,6 +111,15 @@ allowed_redirect_hosts: [cdn.example.org]
 Новые запросы используют обновлённые настройки и пустой кеш 404.
 Начатые загрузки завершаются с прежними настройками. Локальные копии
 остаются на диске.
+
+## Ограничения локальных копий
+
+- [ADR-0001](docs/adr/0001-resource-path.md) — запросы `photo.jpg?w=100`
+  и `photo.jpg?w=800` получают одну копию. Источник получит путь без параметров.
+  Для разных размеров нужны разные пути.
+- [ADR-0002](docs/adr/0002-shared-upload.md) — в общем каталоге все сайты
+  увидят первую успешно записанную копию, даже при одновременных загрузках
+  из разных источников. Для разных версий разделите каталоги.
 
 ## Запуск HTTP-сервера
 
@@ -190,13 +227,11 @@ not_found_ttl: 5m
 
 ## Пользовательская служба
 
-Соберите бинарный файл в постоянном каталоге. Установку выполняйте от
+Используйте [установленный файл](#установка-без-go) в постоянном каталоге. Установку выполняйте от
 текущего пользователя без `sudo`. На macOS нужна графическая сессия,
 на Linux — работающий пользовательский менеджер systemd.
 
 ```sh
-mkdir -p "$HOME/.local/bin"
-go build -o "$HOME/.local/bin/assets-downloader" .
 app="$HOME/.local/bin/assets-downloader"
 "$app" validate
 "$app" service install
@@ -273,7 +308,8 @@ log_format: text
 Из корня проекта запустите [скрипт проверок](scripts/check.sh), который использует
 [Go CI](.github/workflows/ci.yml) при push и создании или обновлении PR.
 Он проверяет форматирование, запускает `go vet`, тесты с детектором гонок
-и покрытием, затем сборку без сохранения бинарного файла.
+и покрытием, затем сборку и проверку четырёх файлов в `dist/`.
+Нужны Go 1.25+, GNU Make и утилита `file`.
 Для детектора гонок нужен C-компилятор и включённый cgo.
 Сквозной тест запускает отдельный процесс nginx с временными настройками
 на локальном порту. Если `nginx` отсутствует в PATH, тест пропускается.
@@ -281,6 +317,12 @@ log_format: text
 ```sh
 sh scripts/check.sh
 ```
+
+Отдельно можно выполнить `make test` для тестов или `make build` для
+кросс-компиляции без cgo. Команда `make check-builds` собирает файлы,
+проверяет формат и архитектуру каждого, затем запускает `version`, `init`
+и `validate` с временной конфигурацией на текущей платформе из таблицы.
+Команда `make` выполняет тесты и `check-builds`.
 
 Для проверки установки, остановки, запуска, перезапуска и удаления службы
 в активной пользовательской сессии macOS (launchd) или Linux (systemd)
