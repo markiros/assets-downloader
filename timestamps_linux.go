@@ -4,17 +4,20 @@ import (
 	"os"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 func setFileModificationTime(file *os.File, modified time.Time) error {
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	accessed := info.Sys().(*syscall.Stat_t).Atim
-	times := []syscall.Timeval{
-		{Sec: accessed.Sec, Usec: accessed.Nsec / 1000},
+	const utimeOmit = (1 << 30) - 2
+	times := [2]syscall.Timespec{
+		{Nsec: utimeOmit},
 		{Sec: modified.Unix()},
 	}
-	return syscall.Futimes(int(file.Fd()), times)
+	// The Linux futimens ABI uses a null path to act on the descriptor.
+	_, _, errno := syscall.Syscall6(syscall.SYS_UTIMENSAT, file.Fd(), 0,
+		uintptr(unsafe.Pointer(&times)), 0, 0, 0)
+	if errno != 0 {
+		return os.NewSyscallError("utimensat", errno)
+	}
+	return nil
 }
