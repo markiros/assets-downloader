@@ -102,25 +102,14 @@ func TestNginxServesLocalCopyWhileDownloaderIsStoppedAndRefetchesAfterRemoval(t 
 		serveImage(w, r)
 	}))
 	defer origin.Close()
-	ln := localListener(t, "127.0.0.1:0")
-	addr := ln.Addr().String()
+	addr := freeAddress(t)
+	app := buildCLI(t, dir, "")
 	file := filepath.Join(dir, "config.yaml")
 	images := filepath.Join(dir, "site images")
 	write(t, file, fmt.Sprintf("listen: %s\nsites:\n  shop.local:\n    source: %s\n    exclude: [/media/private/]\n    paths:\n      /media/: %s\n", addr, origin.URL, images))
-	include := invoke(t, true, "nginx", "--config", file, "shop.local")
+	include := runCLI(t, app, "nginx", "--config", file, "shop.local")
 	base := startNginx(t, bin, dir, include)
 	url := base + "/media/sub/a%20b.png?v=2"
-	start := func(listener net.Listener) *http.Server {
-		cfg, err := loadConfig(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(cfg.close)
-		srv := newServer(cfg, nil)
-		go srv.Serve(listener)
-		t.Cleanup(func() { srv.Close() })
-		return srv
-	}
 	client := http.Client{Timeout: 4 * time.Second}
 	defer client.CloseIdleConnections()
 	copyPath := filepath.Join(images, "sub", "a b.png")
@@ -140,11 +129,9 @@ func TestNginxServesLocalCopyWhileDownloaderIsStoppedAndRefetchesAfterRemoval(t 
 			t.Fatalf("copy mismatch: %v", err)
 		}
 	}
-	srv := start(ln)
+	stop, _ := startCLI(t, app, file, addr)
 	check(1)
-	if err := srv.Close(); err != nil {
-		t.Fatal(err)
-	}
+	stop()
 	check(1)
 	if err := os.Mkdir(filepath.Join(images, "private"), 0755); err != nil {
 		t.Fatal(err)
@@ -161,6 +148,6 @@ func TestNginxServesLocalCopyWhileDownloaderIsStoppedAndRefetchesAfterRemoval(t 
 	if err := os.Remove(copyPath); err != nil {
 		t.Fatal(err)
 	}
-	start(localListener(t, addr))
+	startCLI(t, app, file, addr)
 	check(2)
 }

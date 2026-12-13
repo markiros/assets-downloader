@@ -16,5 +16,17 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Install nginx for integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nginx
+          nginx -v
       - name: Check formatting, vet, test and build
         run: sh scripts/check.sh
+      - name: Test user service with systemd
+        env:
+          ASSETS_TEST_SERVICE: "1"
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          sudo systemctl start "user@$(id -u).service"
+          go test -count=1 -v -run '^TestServiceBinaryUsesIsolatedName$'
