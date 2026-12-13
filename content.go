@@ -32,6 +32,9 @@ var resourceTypes = map[string]string{
 	"zip":  "application/zip",
 	"rar":  "application/vnd.rar",
 	"7z":   "application/x-7z-compressed",
+	"mp4":  "video/mp4",
+	"mov":  "video/quicktime",
+	"webm": "video/webm",
 }
 
 var resourceTypeAliases = map[string][]string{
@@ -72,6 +75,10 @@ func matchesResource(ctx context.Context, ext string, r *io.SectionReader) bool 
 		return matchesRAR(input, r.Size())
 	case "7z":
 		return matches7z(input, r.Size())
+	case "mp4", "mov":
+		return matchesMovie(ext, input, r.Size())
+	case "webm":
+		return matchesWebM(input, r.Size())
 	default:
 		return matchesImage(ext, downloadReader{ctx, r}, r.Size())
 	}

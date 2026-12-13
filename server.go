@@ -96,6 +96,15 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 		log := logger.With("site", host, "path", r.URL.Path, "method", r.Method)
 		log.Debug("request started")
 		result, copy := load(r, host, site)
+		if copy != nil && strings.HasPrefix(result.header.Get("Content-Type"), "video/") {
+			defer copy.Close()
+			w.Header().Set("Content-Type", result.header.Get("Content-Type"))
+			response := &videoResponse{ResponseWriter: w}
+			http.ServeContent(response, r, "", result.modified, copy)
+			result.status = response.status
+			m.record(r.Context(), log, start, result)
+			return
+		}
 		m.record(r.Context(), log, start, result)
 		if result.status == http.StatusMethodNotAllowed {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -113,14 +122,25 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 	})
 }
 
+type videoResponse struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *videoResponse) WriteHeader(status int) {
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
 func openCopyResponse(dir storageRoot, name, ext string) (downloadResult, *os.File) {
 	copy, info, err := dir.openCopy(name)
 	if err != nil {
 		return downloadResult{status: http.StatusInternalServerError}, nil
 	}
 	return downloadResult{
-		status: http.StatusOK,
-		size:   info.Size(),
+		status:   http.StatusOK,
+		size:     info.Size(),
+		modified: info.ModTime(),
 		header: http.Header{
 			"Content-Type":   {resourceTypes[ext]},
 			"Content-Length": {strconv.FormatInt(info.Size(), 10)},
@@ -191,9 +211,10 @@ func copyHeaders(w http.ResponseWriter, header http.Header) {
 }
 
 type downloadResult struct {
-	status int
-	header http.Header
-	size   int64
+	status   int
+	header   http.Header
+	size     int64
+	modified time.Time
 }
 
 func download(client *http.Client, req *http.Request, ext string, dir storageRoot, name string, maxBytes int64, retries int) downloadResult {
