@@ -17,14 +17,14 @@ const usage = "Usage: assets-downloader <init|validate|sites|serve|version> [--c
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, out, errOut io.Writer) int {
-	if err := execute(args, out); err != nil {
+	if err := execute(args, out, errOut); err != nil {
 		fmt.Fprintln(errOut, "Error:", err)
 		return 1
 	}
 	return 0
 }
 
-func execute(args []string, out io.Writer) error {
+func execute(args []string, out, errOut io.Writer) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -67,6 +67,7 @@ func execute(args []string, out io.Writer) error {
 		return err
 	}
 	defer cfg.close()
+	cfg.warnSharedDirectories(errOut)
 	if args[0] == "serve" {
 		return newServer(cfg, nil).ListenAndServe()
 	}
@@ -83,6 +84,21 @@ func execute(args []string, out io.Writer) error {
 		fmt.Fprintln(out, name)
 	}
 	return nil
+}
+
+func (cfg Config) warnSharedDirectories(out io.Writer) {
+	owners := make(map[string]string)
+	for name, site := range cfg.Sites {
+		for _, root := range site.roots {
+			dir := filepath.Join(root.anchor.Name(), root.relative)
+			owner, seen := owners[dir]
+			if !seen {
+				owners[dir] = name
+			} else if cfg.Sites[owner].Source != site.Source {
+				fmt.Fprintf(out, "Warning: %s and %s share %q with different sources. The first published copy wins.\n", owner, name, dir)
+			}
+		}
+	}
 }
 
 const example = `listen: "127.0.0.1:8090"

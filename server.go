@@ -22,6 +22,12 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 	}
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	pool := newDownloads(cfg)
+	aliases := make(map[string]string)
+	for name, site := range cfg.Sites {
+		for _, alias := range site.Aliases {
+			aliases[alias] = name
+		}
+	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -30,6 +36,9 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 		}
 		host, _, _ := strings.Cut(r.Host, ":")
 		host = strings.ToLower(host)
+		if name, ok := aliases[host]; ok {
+			host = name
+		}
 		site := cfg.Sites[host]
 		dir, name, ok := site.destination(r.URL.Path)
 		if !ok {
