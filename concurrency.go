@@ -37,6 +37,11 @@ func newDownloads(cfg Config) *downloads {
 	}
 }
 
+// The caller must hold d.mu.
+func (d *downloads) hasCached404Locked(key resourceKey, now time.Time) bool {
+	return now.Before(d.missing[key])
+}
+
 func (d *downloads) run(ctx context.Context, key requestKey, load func(context.Context) downloadResult) downloadResult {
 	d.mu.Lock()
 	now := time.Now()
@@ -48,7 +53,7 @@ func (d *downloads) run(ctx context.Context, key requestKey, load func(context.C
 		}
 		d.nextCleanup = now.Add(d.ttl)
 	}
-	if now.Before(d.missing[key.resourceKey]) {
+	if d.hasCached404Locked(key.resourceKey, now) {
 		d.mu.Unlock()
 		return downloadResult{status: http.StatusNotFound}
 	}
@@ -75,7 +80,7 @@ func (d *downloads) run(ctx context.Context, key requestKey, load func(context.C
 		// Publish the result before the next queued request can take this slot.
 		defer func() { <-d.slots }()
 		d.mu.Lock()
-		cached = time.Now().Before(d.missing[key.resourceKey])
+		cached = d.hasCached404Locked(key.resourceKey, time.Now())
 		d.mu.Unlock()
 		if cached {
 			result.status = http.StatusNotFound
@@ -89,7 +94,7 @@ func (d *downloads) run(ctx context.Context, key requestKey, load func(context.C
 	d.mu.Lock()
 	if !cached && result.status == http.StatusNotFound && d.ttl > 0 {
 		// Concurrent GET and HEAD share the first unexpired 404.
-		if now := time.Now(); !now.Before(d.missing[key.resourceKey]) {
+		if now := time.Now(); !d.hasCached404Locked(key.resourceKey, now) {
 			d.missing[key.resourceKey] = now.Add(d.ttl)
 		}
 	} else if result.status == http.StatusOK {

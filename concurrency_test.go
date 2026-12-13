@@ -13,11 +13,9 @@ import (
 
 func testDownloader(t *testing.T, ttl string, source http.HandlerFunc) func(string) *httptest.ResponseRecorder {
 	t.Helper()
-	srv, _ := testServer(t, source, "concurrency: 2\nnot_found_ttl: "+ttl+"\n")
+	srv, _ := newTestServer(t, source, "concurrency: 2\nnot_found_ttl: "+ttl+"\n")
 	return func(path string) *httptest.ResponseRecorder {
-		r := httptest.NewRecorder()
-		srv.Handler.ServeHTTP(r, httptest.NewRequest("GET", "http://shop.local/upload/"+path, nil))
-		return r
+		return serveTestRequest(srv.Handler, http.MethodGet, "/upload/"+path)
 	}
 }
 
@@ -94,12 +92,12 @@ func TestZeroTTLDisablesMissingCache(t *testing.T) {
 	}
 }
 
-func TestMixedMethods(t *testing.T) {
+func TestConcurrentGetAndHeadShareFirst404WithoutExtendingTTL(t *testing.T) {
 	for _, limit := range []int{1, 2} {
 		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var calls atomic.Int32
-				srv, _ := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+				srv, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 					n := calls.Add(1)
 					if n > 2 {
 						w.Header().Set("Content-Type", "image/png")
@@ -110,9 +108,7 @@ func TestMixedMethods(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 				}, fmt.Sprintf("concurrency: %d\nnot_found_ttl: 5s\n", limit))
 				request := func(method string) int {
-					res := httptest.NewRecorder()
-					srv.Handler.ServeHTTP(res, httptest.NewRequest(method, "http://shop.local/upload/a.png", nil))
-					return res.Code
+					return serveTestRequest(srv.Handler, method, "/upload/a.png").Code
 				}
 				done := make(chan int, 2)
 				for _, method := range []string{"GET", "HEAD"} {

@@ -34,14 +34,18 @@ func requestImage(t *testing.T, method string, source http.HandlerFunc) (*httpte
 }
 func requestLimitedImage(t *testing.T, method string, source http.HandlerFunc, limit int64) (*httptest.ResponseRecorder, string) {
 	t.Helper()
-	srv, upload := testServer(t, source, fmt.Sprintf("max_bytes: %d\n", limit))
-	req := httptest.NewRequest(method, "http://shop.local"+imagePath+"?w=100", nil)
-	res := httptest.NewRecorder()
-	srv.Handler.ServeHTTP(res, req)
-	return res, upload
+	srv, upload := newTestServer(t, source, fmt.Sprintf("max_bytes: %d\n", limit))
+	return serveTestRequest(srv.Handler, method, imagePath+"?w=100"), upload
 }
 
-func testServer(t *testing.T, source http.HandlerFunc, options string) (*http.Server, string) {
+func serveTestRequest(handler http.Handler, method, path string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "http://shop.local"+path, nil)
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	return res
+}
+
+func newTestServer(t *testing.T, source http.HandlerFunc, options string) (*http.Server, string) {
 	t.Helper()
 	dir := t.TempDir()
 	file := filepath.Join(dir, "config.yaml")
