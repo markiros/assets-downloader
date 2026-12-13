@@ -26,6 +26,20 @@ var resourceTypes = map[string]string{
 	"docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 	"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 	"pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	"wav":  "audio/wav",
+	"mp3":  "audio/mpeg",
+	"ogg":  "audio/ogg",
+	"zip":  "application/zip",
+	"rar":  "application/vnd.rar",
+	"7z":   "application/x-7z-compressed",
+}
+
+var resourceTypeAliases = map[string][]string{
+	"ico": {"image/x-icon"},
+	"wav": {"audio/wave", "audio/x-wav", "audio/vnd.wave"},
+	"ogg": {"application/ogg"},
+	"zip": {"application/x-zip-compressed"},
+	"rar": {"application/x-rar-compressed"},
 }
 
 func supportedExtensions() string {
@@ -34,7 +48,7 @@ func supportedExtensions() string {
 
 func matchesType(ext, header string) bool {
 	typ, _, err := mime.ParseMediaType(header)
-	return err == nil && (typ == resourceTypes[ext] || typ == "application/octet-stream" || ext == "ico" && typ == "image/x-icon")
+	return err == nil && (typ == resourceTypes[ext] || typ == "application/octet-stream" || slices.Contains(resourceTypeAliases[ext], typ))
 }
 
 func matchesResource(ctx context.Context, ext string, r *io.SectionReader) bool {
@@ -46,6 +60,18 @@ func matchesResource(ctx context.Context, ext string, r *io.SectionReader) bool 
 		return matchesBinaryOffice(ext, input, r.Size())
 	case "docx", "xlsx", "pptx":
 		return matchesOpenXML(ext, input, r.Size())
+	case "mp3":
+		return matchesMP3(input, r.Size())
+	case "ogg":
+		return matchesOgg(input, r.Size())
+	case "wav":
+		return matchesWAV(input, r.Size())
+	case "zip":
+		return matchesZIP(input, r.Size())
+	case "rar":
+		return matchesRAR(input, r.Size())
+	case "7z":
+		return matches7z(input, r.Size())
 	default:
 		return matchesImage(ext, downloadReader{ctx, r}, r.Size())
 	}
