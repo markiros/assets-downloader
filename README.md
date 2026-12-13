@@ -1,6 +1,7 @@
 # assets-downloader
 
 Утилита для загрузки недостающих ресурсов локального сайта по запросу nginx.
+
 ## Установка без Go
 
 Войдите в GitHub, откройте успешный запуск [Go CI для main](https://github.com/markiros/assets-downloader/actions/workflows/ci.yml?query=branch%3Amain)
