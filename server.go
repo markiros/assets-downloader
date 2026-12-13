@@ -264,7 +264,8 @@ func fetchResource(client *http.Client, req *http.Request, ext string, dir stora
 	if !valid {
 		return downloadResult{status: http.StatusBadGateway}, nil
 	}
-	if err := dir.publishCopy(ctx, &stage, name, size); err != nil {
+	modified, _ := http.ParseTime(resp.Header.Get("Last-Modified"))
+	if err := dir.publishCopy(ctx, &stage, name, size, modified); err != nil {
 		if err := ctx.Err(); err != nil {
 			return downloadResult{}, err
 		}

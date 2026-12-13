@@ -131,27 +131,50 @@ func TestConcurrentDownloadsPublishOneCompleteCopy(t *testing.T) {
 	}
 	first := largePNG(2)
 	second := largePNG(3)
-	results := make(chan int, 2)
-	for _, body := range []string{first, second} {
+	dates := map[string]string{
+		first:  "Fri, 04 Mar 2022 05:06:07 GMT",
+		second: "Sat, 05 Mar 2022 05:06:07 GMT",
+	}
+	results := make(chan *httptest.ResponseRecorder, 2)
+	for body, date := range dates {
 		h := storageHandler(t, dir, func(w http.ResponseWriter, _ *http.Request) {
 			ready <- struct{}{}
 			<-release
+			w.Header().Set("Last-Modified", date)
 			fmt.Fprint(w, body)
 		})
-		go func() { results <- getResource(h, "cache/file.png").Code }()
+		go func() { results <- getResource(h, "cache/file.png") }()
 	}
 	<-ready
 	<-ready
 	close(release)
-	for range 2 {
-		if status := <-results; status != 200 {
-			t.Errorf("status %d", status)
-		}
-	}
 	cache := filepath.Join(dir, "cache")
-	data, err := os.ReadFile(filepath.Join(cache, "file.png"))
+	var copies []*httptest.ResponseRecorder
+	for range 2 {
+		res := <-results
+		if res.Code != http.StatusOK {
+			t.Fatalf("status %d", res.Code)
+		}
+		copies = append(copies, res)
+	}
+	file := filepath.Join(cache, "file.png")
+	data, err := os.ReadFile(file)
 	if err != nil || (string(data) != first && string(data) != second) {
 		t.Fatalf("incomplete copy (%d bytes): %v", len(data), err)
+	}
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	date := dates[string(data)]
+	if got := info.ModTime().UTC().Format(http.TimeFormat); got != date {
+		t.Fatalf("local copy Last-Modified = %q, want %q", got, date)
+	}
+	for _, res := range copies {
+		if res.Body.String() != string(data) || res.Header().Get("Last-Modified") != date {
+			t.Errorf("response has %d bytes and Last-Modified %q, want published copy and %q",
+				res.Body.Len(), res.Header().Get("Last-Modified"), date)
+		}
 	}
 	assertEntryCount(t, cache, 1)
 	assertEntryCount(t, dir, 1)

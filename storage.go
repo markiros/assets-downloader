@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Pin the nearest existing directory so HEAD never needs to create a section.
@@ -159,9 +160,9 @@ func (stage *stagedCopy) discard() {
 	}
 }
 
-func (dir storageRoot) publishCopy(ctx context.Context, stage *stagedCopy, name string, size int64) error {
+func (dir storageRoot) publishCopy(ctx context.Context, stage *stagedCopy, name string, size int64, modified time.Time) error {
 	if stage.root != dir.anchor || dir.relative == "." {
-		return stage.publish(ctx, name)
+		return stage.publish(ctx, name, modified)
 	}
 	root, err := dir.openSection(true)
 	if err != nil {
@@ -177,10 +178,15 @@ func (dir storageRoot) publishCopy(ctx context.Context, stage *stagedCopy, name 
 	if _, err := io.CopyN(local.file, downloadReader{ctx, io.NewSectionReader(stage.file, 0, size)}, size); err != nil {
 		return err
 	}
-	return local.publish(ctx, name)
+	return local.publish(ctx, name, modified)
 }
 
-func (stage *stagedCopy) publish(ctx context.Context, name string) error {
+func (stage *stagedCopy) publish(ctx context.Context, name string, modified time.Time) error {
+	if !modified.IsZero() {
+		if err := setFileModificationTime(stage.file, modified); err != nil {
+			return err
+		}
+	}
 	err := stage.file.Close()
 	stage.file = nil
 	if err != nil {
