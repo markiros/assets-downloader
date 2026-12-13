@@ -41,12 +41,6 @@ func writeNginx(out io.Writer, cfg Config, domain string) error {
 			}
 		}
 	}
-	var extensions []string
-	for _, ext := range site.Extensions {
-		if imageTypes[ext] != "" {
-			extensions = append(extensions, ext)
-		}
-	}
 	var b strings.Builder
 	for _, prefix := range slices.Sorted(maps.Keys(locations)) {
 		dir := locations[prefix]
@@ -55,7 +49,7 @@ func writeNginx(out io.Writer, cfg Config, domain string) error {
 		}
 		fmt.Fprintf(&b, `location ^~ "%s" {
 `, prefix)
-		if dir == "" || len(extensions) == 0 {
+		if dir == "" || len(site.Extensions) == 0 {
 			b.WriteString("    return 404;\n")
 		} else {
 			dir = filepath.Clean(dir)
@@ -63,7 +57,7 @@ func writeNginx(out io.Writer, cfg Config, domain string) error {
     disable_symlinks on "from=%s";
     if ($uri !~* \.(%s)$) { return 404; }
     try_files $uri @assets_downloader;
-`, dir, dir, strings.Join(extensions, "|"))
+`, dir, dir, strings.Join(site.Extensions, "|"))
 		}
 		b.WriteString("}\n\n")
 	}

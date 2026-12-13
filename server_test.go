@@ -48,10 +48,15 @@ func serveTestRequest(handler http.Handler, method, path string) *httptest.Respo
 
 func newTestServer(t *testing.T, source http.HandlerFunc, options string) (*http.Server, string) {
 	t.Helper()
+	return newTestSite(t, source, options, "")
+}
+
+func newTestSite(t *testing.T, source http.HandlerFunc, options, siteOptions string) (*http.Server, string) {
+	t.Helper()
 	dir := t.TempDir()
 	file := filepath.Join(dir, "config.yaml")
 	upload := filepath.Join(dir, "upload")
-	write(t, file, options+fmt.Sprintf("sites:\n  shop.local:\n    source: %s\n    upload: %s\n", "http://origin.local", upload))
+	write(t, file, options+fmt.Sprintf("sites:\n  shop.local:\n    source: %s\n    upload: %s\n", "http://origin.local", upload)+siteOptions)
 	cfg, err := loadConfig(file)
 	if err != nil {
 		t.Fatal(err)

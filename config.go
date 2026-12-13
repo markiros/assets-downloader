@@ -221,7 +221,6 @@ func parseConfig(files []configFile) (Config, error) {
 }
 
 var label = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-var extension = regexp.MustCompile("^[a-z0-9]+$")
 var envRef = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$`)
 
 func validHost(host string) bool {
@@ -272,8 +271,8 @@ func (s *Site) validate() error {
 		s.Extensions = []string{"jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "ico"}
 	}
 	for _, ext := range s.Extensions {
-		if !extension.MatchString(ext) {
-			return errors.New("invalid extension")
+		if resourceTypes[ext] == "" {
+			return fmt.Errorf("unsupported extension %q (supported: %s)", ext, supportedExtensions())
 		}
 	}
 	if s.Auth != nil {

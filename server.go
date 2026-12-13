@@ -122,7 +122,7 @@ func openCopyResponse(dir storageRoot, name, ext string) (downloadResult, *os.Fi
 		status: http.StatusOK,
 		size:   info.Size(),
 		header: http.Header{
-			"Content-Type":   {imageTypes[ext]},
+			"Content-Type":   {resourceTypes[ext]},
 			"Content-Length": {strconv.FormatInt(info.Size(), 10)},
 			"Last-Modified":  {info.ModTime().UTC().Format(http.TimeFormat)},
 		},
@@ -165,7 +165,7 @@ func (site Site) checkRedirect(req *http.Request, via []*http.Request) error {
 
 func (site Site) destination(p string) (storageRoot, string, bool) {
 	ext := strings.ToLower(strings.TrimPrefix(path.Ext(p), "."))
-	if !fs.ValidPath(strings.TrimPrefix(p, "/")) || strings.ContainsAny(p, "\\\x00") || imageTypes[ext] == "" || !slices.Contains(site.Extensions, ext) {
+	if !fs.ValidPath(strings.TrimPrefix(p, "/")) || strings.ContainsAny(p, "\\\x00") || resourceTypes[ext] == "" || !slices.Contains(site.Extensions, ext) {
 		return storageRoot{}, "", false
 	}
 	for _, prefix := range site.Exclude {
@@ -199,7 +199,7 @@ type downloadResult struct {
 func download(client *http.Client, req *http.Request, ext string, dir storageRoot, name string, maxBytes int64, retries int) downloadResult {
 	ctx := req.Context()
 	for attempt := 0; ; attempt++ {
-		result, err := fetchImage(client, req, ext, dir, name, maxBytes)
+		result, err := fetchResource(client, req, ext, dir, name, maxBytes)
 		if err == nil {
 			return result
 		}
@@ -214,7 +214,7 @@ func download(client *http.Client, req *http.Request, ext string, dir storageRoo
 }
 
 // Only transport and body read failures are eligible for another attempt.
-func fetchImage(client *http.Client, req *http.Request, ext string, dir storageRoot, name string, limit int64) (downloadResult, error) {
+func fetchResource(client *http.Client, req *http.Request, ext string, dir storageRoot, name string, limit int64) (downloadResult, error) {
 	resp, err := client.Do(req)
 	if err != nil {
 		return downloadResult{}, err
@@ -257,7 +257,7 @@ func fetchImage(client *http.Client, req *http.Request, ext string, dir storageR
 		}
 	}
 	ctx := req.Context()
-	valid := matchesImage(ext, downloadReader{ctx, io.NewSectionReader(stage.file, 0, size)}, size)
+	valid := matchesResource(ctx, ext, io.NewSectionReader(stage.file, 0, size))
 	if err := ctx.Err(); err != nil {
 		return downloadResult{}, err
 	}
@@ -294,4 +294,16 @@ func (r downloadReader) Read(data []byte) (int, error) {
 		return 0, err
 	}
 	return r.Reader.Read(data)
+}
+
+type downloadReaderAt struct {
+	context.Context
+	io.ReaderAt
+}
+
+func (r downloadReaderAt) ReadAt(data []byte, offset int64) (int, error) {
+	if err := r.Err(); err != nil {
+		return 0, err
+	}
+	return r.ReaderAt.ReadAt(data, offset)
 }

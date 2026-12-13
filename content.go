@@ -3,23 +3,68 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/xml"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
+	"maps"
 	"mime"
+	"slices"
+	"strings"
 )
 
-var imageTypes = map[string]string{
+var resourceTypes = map[string]string{
 	"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif",
 	"webp": "image/webp", "avif": "image/avif", "svg": "image/svg+xml", "ico": "image/vnd.microsoft.icon",
+	"pdf":  "application/pdf",
+	"doc":  "application/msword",
+	"xls":  "application/vnd.ms-excel",
+	"ppt":  "application/vnd.ms-powerpoint",
+	"docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	"pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+
+func supportedExtensions() string {
+	return strings.Join(slices.Sorted(maps.Keys(resourceTypes)), ", ")
 }
 
 func matchesType(ext, header string) bool {
 	typ, _, err := mime.ParseMediaType(header)
-	return err == nil && (typ == imageTypes[ext] || ext == "ico" && typ == "image/x-icon")
+	return err == nil && (typ == resourceTypes[ext] || typ == "application/octet-stream" || ext == "ico" && typ == "image/x-icon")
+}
+
+func matchesResource(ctx context.Context, ext string, r *io.SectionReader) bool {
+	input := downloadReaderAt{ctx, r}
+	switch ext {
+	case "pdf":
+		return matchesPDF(input, r.Size())
+	case "doc", "xls", "ppt":
+		return matchesBinaryOffice(ext, input, r.Size())
+	case "docx", "xlsx", "pptx":
+		return matchesOpenXML(ext, input, r.Size())
+	default:
+		return matchesImage(ext, downloadReader{ctx, r}, r.Size())
+	}
+}
+
+func matchesPDF(r io.ReaderAt, size int64) bool {
+	var header [9]byte
+	if _, err := r.ReadAt(header[:], 0); err != nil || string(header[:5]) != "%PDF-" {
+		return false
+	}
+	version := header[5:8]
+	if !(version[0] == '1' && version[1] == '.' && version[2] >= '0' && version[2] <= '7' || string(version) == "2.0") ||
+		header[8] != '\r' && header[8] != '\n' {
+		return false
+	}
+	var tail [1024]byte
+	end := tail[:min(size, int64(len(tail)))]
+	_, err := r.ReadAt(end, size-int64(len(end)))
+	return err == nil && bytes.HasSuffix(bytes.TrimRight(end, "\x00\t\n\f\r "), []byte("%%EOF"))
 }
 
 func matchesImage(ext string, r io.Reader, size int64) bool {
