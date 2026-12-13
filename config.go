@@ -29,6 +29,7 @@ type Config struct {
 	LogFormat      string        `yaml:"log_format"`
 }
 type Site struct {
+	username, password   string
 	roots                map[string]storageRoot
 	Source               string
 	Aliases              []string
@@ -188,12 +189,19 @@ func (s *Site) validate() error {
 		}
 	}
 	if s.Auth != nil {
-		for _, ref := range []string{s.Auth.Username, s.Auth.Password} {
-			match := envRef.FindStringSubmatch(ref)
-			if match == nil || os.Getenv(match[1]) == "" {
-				return errors.New("auth requires populated environment variable references")
-			}
+		s.username = authValue(s.Auth.Username)
+		s.password = authValue(s.Auth.Password)
+		if s.username == "" || s.password == "" {
+			return errors.New("auth requires populated environment variable references")
 		}
 	}
 	return nil
+}
+
+func authValue(ref string) string {
+	match := envRef.FindStringSubmatch(ref)
+	if match == nil {
+		return ""
+	}
+	return os.Getenv(match[1])
 }

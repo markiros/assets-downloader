@@ -20,10 +20,11 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 		tr.DialContext = (&net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext
 		transport = tr
 	}
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	clients := make(map[string]*http.Client)
 	pool := newDownloads(cfg)
 	aliases := make(map[string]string)
 	for name, site := range cfg.Sites {
+		clients[name] = &http.Client{Transport: transport, CheckRedirect: site.checkRedirect}
 		for _, alias := range site.Aliases {
 			aliases[alias] = name
 		}
@@ -52,10 +53,11 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 			return
 		}
 		req.Header.Set("Accept-Encoding", "identity")
+		site.authorize(req)
 		ext := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
 		key := requestKey{resourceKey{host, r.URL.Path}, r.Method}
 		result := pool.run(r.Context(), key, func(ctx context.Context) downloadResult {
-			result := download(client, req.WithContext(ctx), ext, cfg)
+			result := download(clients[host], req.WithContext(ctx), ext, cfg)
 			if result.status == http.StatusOK && r.Method == http.MethodGet {
 				if err := dir.saveCopy(name, result.data); err != nil {
 					return downloadResult{status: http.StatusInternalServerError}
@@ -83,6 +85,31 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 		DisableGeneralOptionsHandler: true,
 		ReadHeaderTimeout:            5 * time.Second,
 	}
+}
+
+func (site Site) authorize(req *http.Request) {
+	if site.Auth != nil {
+		req.SetBasicAuth(site.username, site.password)
+	}
+}
+
+func (site Site) checkRedirect(req *http.Request, via []*http.Request) error {
+	const maxRedirects = 5
+	target, origin := req.URL, via[0].URL
+	if len(via) > maxRedirects || target.User != nil || (target.Scheme != "https" && target.Scheme != "http") {
+		return http.ErrUseLastResponse
+	}
+	// net/http can copy credentials to subdomains and other ports.
+	req.Header.Del("Authorization")
+	req.Header.Del("Referer")
+	if target.Scheme == origin.Scheme && strings.EqualFold(target.Host, origin.Host) {
+		site.authorize(req)
+		return nil
+	}
+	if !slices.Contains(site.AllowedRedirectHosts, strings.ToLower(target.Hostname())) {
+		return http.ErrUseLastResponse
+	}
+	return nil
 }
 
 func (site Site) destination(p string) (storageRoot, string, bool) {
