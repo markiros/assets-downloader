@@ -4,12 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,8 +23,7 @@ type Config struct {
 	Listen         string
 	Sites          map[string]Site
 	ConnectTimeout time.Duration `yaml:"connect_timeout"`
-	Timeout        time.Duration
-	MaxBytes       int64 `yaml:"max_bytes"`
+	downloadLimits `yaml:",inline"`
 	Concurrency    int
 	Retries        int
 	NotFoundTTL    time.Duration `yaml:"not_found_ttl"`
@@ -30,6 +31,7 @@ type Config struct {
 	LogFormat      string        `yaml:"log_format"`
 }
 type Site struct {
+	downloadLimits       `yaml:",inline"`
 	username, password   string
 	roots                map[string]storageRoot
 	Source               string
@@ -40,6 +42,62 @@ type Site struct {
 	Extensions           []string
 	AllowedRedirectHosts []string `yaml:"allowed_redirect_hosts"`
 	Auth                 *struct{ Username, Password string }
+}
+
+type downloadLimits struct {
+	// A node distinguishes an omitted size from null and avoids YAML's rounding of floats.
+	MaxBytesValue yaml.Node      `yaml:"max_bytes"`
+	TimeoutValue  *time.Duration `yaml:"timeout"`
+	MaxBytes      int64          `yaml:"-"`
+	Timeout       time.Duration  `yaml:"-"`
+}
+
+func (limits *downloadLimits) resolve(defaults downloadLimits) error {
+	resolved := downloadLimits{MaxBytes: defaults.MaxBytes, Timeout: defaults.Timeout}
+	if !limits.MaxBytesValue.IsZero() {
+		size, err := parseMaxBytes(&limits.MaxBytesValue)
+		if err != nil {
+			return err
+		}
+		resolved.MaxBytes = size
+	}
+	if limits.TimeoutValue != nil {
+		if *limits.TimeoutValue <= 0 {
+			return errors.New("invalid timeout")
+		}
+		resolved.Timeout = *limits.TimeoutValue
+	}
+	*limits = resolved
+	return nil
+}
+
+var sizeWithUnit = regexp.MustCompile(`^([0-9]+)[ \t]*([A-Za-z]*)$`)
+var sizeMultipliers = map[string]int64{
+	"": 1, "KB": 1000, "MB": 1000 * 1000, "GB": 1000 * 1000 * 1000,
+	"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30,
+}
+
+func parseMaxBytes(value *yaml.Node) (int64, error) {
+	var size int64
+	switch value.ShortTag() {
+	case "!!int":
+		if err := value.Decode(&size); err == nil && size > 0 {
+			return size, nil
+		}
+	case "!!str":
+		var text string
+		if err := value.Decode(&text); err == nil {
+			parts := sizeWithUnit.FindStringSubmatch(strings.TrimSpace(text))
+			if parts != nil {
+				multiplier := sizeMultipliers[parts[2]]
+				size, err := strconv.ParseInt(parts[1], 10, 64)
+				if err == nil && size > 0 && multiplier > 0 && size <= math.MaxInt64/multiplier {
+					return size * multiplier, nil
+				}
+			}
+		}
+	}
+	return 0, errors.New("invalid max_bytes")
 }
 
 type configFile struct{ name, data string }
@@ -93,7 +151,7 @@ func loadConfig(file string) (Config, error) {
 }
 
 func parseConfig(files []configFile) (Config, error) {
-	cfg := Config{files: files, Listen: "127.0.0.1:8090", Sites: map[string]Site{}, ConnectTimeout: 5 * time.Second, Timeout: 30 * time.Second, MaxBytes: 50 << 20, Concurrency: 10, Retries: 1, NotFoundTTL: 5 * time.Minute, LogLevel: "info", LogFormat: "text"}
+	cfg := Config{files: files, Listen: "127.0.0.1:8090", Sites: map[string]Site{}, ConnectTimeout: 5 * time.Second, Concurrency: 10, Retries: 1, NotFoundTTL: 5 * time.Minute, LogLevel: "info", LogFormat: "text"}
 	if err := decodeFile(files[0], &cfg); err != nil {
 		return Config{}, err
 	}
@@ -101,7 +159,10 @@ func parseConfig(files []configFile) (Config, error) {
 	if err != nil || addr.Port() == 0 || cfg.Sites == nil {
 		return Config{}, errors.New("expected listen IP:port and a sites mapping")
 	}
-	if cfg.ConnectTimeout <= 0 || cfg.Timeout <= 0 || cfg.MaxBytes <= 0 || cfg.Concurrency <= 0 || cfg.Retries < 0 || cfg.NotFoundTTL < 0 {
+	if err := cfg.downloadLimits.resolve(downloadLimits{MaxBytes: 50 << 20, Timeout: 30 * time.Second}); err != nil {
+		return Config{}, err
+	}
+	if cfg.ConnectTimeout <= 0 || cfg.Concurrency <= 0 || cfg.Retries < 0 || cfg.NotFoundTTL < 0 {
 		return Config{}, errors.New("invalid download limits")
 	}
 	switch cfg.LogLevel {
@@ -137,6 +198,9 @@ func parseConfig(files []configFile) (Config, error) {
 			seen[host] = true
 		}
 		if err := site.validate(); err != nil {
+			return Config{}, fmt.Errorf("site %s: %w", name, err)
+		}
+		if err := site.downloadLimits.resolve(cfg.downloadLimits); err != nil {
 			return Config{}, fmt.Errorf("site %s: %w", name, err)
 		}
 		cfg.Sites[name] = site

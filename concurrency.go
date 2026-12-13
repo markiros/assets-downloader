@@ -20,7 +20,6 @@ type pendingDownload struct {
 type downloads struct {
 	slots       chan struct{}
 	ttl         time.Duration
-	timeout     time.Duration
 	mu          sync.Mutex
 	active      map[requestKey]*pendingDownload
 	missing     map[resourceKey]time.Time
@@ -31,7 +30,6 @@ func newDownloads(cfg Config) *downloads {
 	return &downloads{
 		slots:   make(chan struct{}, cfg.Concurrency),
 		ttl:     cfg.NotFoundTTL,
-		timeout: cfg.Timeout,
 		active:  make(map[requestKey]*pendingDownload),
 		missing: make(map[resourceKey]time.Time),
 	}
@@ -42,7 +40,7 @@ func (d *downloads) hasCached404Locked(key resourceKey, now time.Time) bool {
 	return now.Before(d.missing[key])
 }
 
-func (d *downloads) run(ctx context.Context, key requestKey, load func(context.Context) downloadResult) downloadResult {
+func (d *downloads) run(ctx context.Context, key requestKey, timeout time.Duration, load func(context.Context) downloadResult) downloadResult {
 	d.mu.Lock()
 	now := time.Now()
 	if len(d.missing) > 0 && !now.Before(d.nextCleanup) {
@@ -71,7 +69,7 @@ func (d *downloads) run(ctx context.Context, key requestKey, load func(context.C
 	d.mu.Unlock()
 
 	// The shared timeout includes the queue and survives the first client disconnecting.
-	shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.timeout)
+	shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	var result downloadResult
 	var cached bool
@@ -82,9 +80,12 @@ func (d *downloads) run(ctx context.Context, key requestKey, load func(context.C
 		d.mu.Lock()
 		cached = d.hasCached404Locked(key.resourceKey, time.Now())
 		d.mu.Unlock()
-		if cached {
+		switch {
+		case shared.Err() != nil:
+			result.status = http.StatusGatewayTimeout
+		case cached:
 			result.status = http.StatusNotFound
-		} else {
+		default:
 			result = load(shared)
 		}
 	case <-shared.Done():

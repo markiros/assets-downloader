@@ -55,12 +55,12 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 		site.authorize(req)
 		ext := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
 		key := requestKey{resourceKey{host, r.URL.Path}, r.Method}
-		return pool.run(r.Context(), key, func(ctx context.Context) (loaded downloadResult) {
+		return pool.run(r.Context(), key, site.Timeout, func(ctx context.Context) (loaded downloadResult) {
 			if r.Method == http.MethodGet {
 				m.startDownload()
 				defer func() { m.finishDownload(loaded) }()
 			}
-			result := download(clients[host], req.WithContext(ctx), ext, cfg)
+			result := download(clients[host], req.WithContext(ctx), ext, site.MaxBytes, cfg.Retries)
 			if result.status == http.StatusOK && r.Method == http.MethodGet {
 				if err := dir.saveCopy(name, result.data); err != nil {
 					return downloadResult{status: http.StatusInternalServerError}
@@ -174,14 +174,14 @@ type downloadResult struct {
 	data   []byte
 }
 
-func download(client *http.Client, req *http.Request, ext string, cfg Config) downloadResult {
+func download(client *http.Client, req *http.Request, ext string, maxBytes int64, retries int) downloadResult {
 	ctx := req.Context()
 	for attempt := 0; ; attempt++ {
-		result, err := fetchImage(client, req, ext, cfg.MaxBytes)
+		result, err := fetchImage(client, req, ext, maxBytes)
 		if err == nil {
 			return result
 		}
-		if ctx.Err() != nil || attempt >= cfg.Retries {
+		if ctx.Err() != nil || attempt >= retries {
 			var networkError net.Error
 			if ctx.Err() == context.DeadlineExceeded || errors.As(err, &networkError) && networkError.Timeout() {
 				return downloadResult{status: http.StatusGatewayTimeout}
