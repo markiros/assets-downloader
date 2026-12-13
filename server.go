@@ -29,7 +29,8 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 			return
 		}
 		host, _, _ := strings.Cut(r.Host, ":")
-		site := cfg.Sites[strings.ToLower(host)]
+		host = strings.ToLower(host)
+		site := cfg.Sites[host]
 		dir, name, ok := site.destination(r.URL.Path)
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -43,7 +44,7 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 		}
 		req.Header.Set("Accept-Encoding", "identity")
 		ext := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
-		key := requestKey{resourceKey{strings.ToLower(host), r.URL.Path}, r.Method}
+		key := requestKey{resourceKey{host, r.URL.Path}, r.Method}
 		result := pool.run(r.Context(), key, func(ctx context.Context) downloadResult {
 			result := download(client, req.WithContext(ctx), ext, cfg)
 			if result.status == http.StatusOK && r.Method == http.MethodGet {

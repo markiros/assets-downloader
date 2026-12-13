@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
+
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -13,18 +13,10 @@ import (
 
 func testDownloader(t *testing.T, ttl string, source http.HandlerFunc) func(string) *httptest.ResponseRecorder {
 	t.Helper()
-	dir := t.TempDir()
-	file := filepath.Join(dir, "config.yaml")
-	write(t, file, fmt.Sprintf("concurrency: 2\nnot_found_ttl: %s\nsites:\n  shop.local:\n    source: http://origin.local\n    upload: %s/upload\n", ttl, dir))
-	cfg, err := loadConfig(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(cfg.close)
-	h := newServer(cfg, localTransport(source)).Handler
+	srv, _ := testServer(t, source, "concurrency: 2\nnot_found_ttl: "+ttl+"\n")
 	return func(path string) *httptest.ResponseRecorder {
 		r := httptest.NewRecorder()
-		h.ServeHTTP(r, httptest.NewRequest("GET", "http://shop.local/upload/"+path, nil))
+		srv.Handler.ServeHTTP(r, httptest.NewRequest("GET", "http://shop.local/upload/"+path, nil))
 		return r
 	}
 }
@@ -99,5 +91,48 @@ func TestZeroTTLDisablesMissingCache(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatal("404 cached with zero TTL")
+	}
+}
+
+func TestMixedMethods(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				srv, _ := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+					n := calls.Add(1)
+					if n > 2 {
+						w.Header().Set("Content-Type", "image/png")
+						fmt.Fprint(w, imageBytes)
+						return
+					}
+					time.Sleep(time.Duration(n) * time.Second)
+					w.WriteHeader(http.StatusNotFound)
+				}, fmt.Sprintf("concurrency: %d\nnot_found_ttl: 5s\n", limit))
+				request := func(method string) int {
+					res := httptest.NewRecorder()
+					srv.Handler.ServeHTTP(res, httptest.NewRequest(method, "http://shop.local/upload/a.png", nil))
+					return res.Code
+				}
+				done := make(chan int, 2)
+				for _, method := range []string{"GET", "HEAD"} {
+					go func() { done <- request(method) }()
+				}
+				for range 2 {
+					if code := <-done; code != 404 {
+						t.Errorf("status = %d, want 404", code)
+					}
+				}
+				if n := calls.Load(); int(n) != limit {
+					t.Fatalf("origin calls = %d, want %d", n, limit)
+				}
+				if limit == 2 {
+					time.Sleep(4 * time.Second)
+					if code := request("GET"); code != 200 {
+						t.Errorf("GET at first expiry = %d, want 200", code)
+					}
+				}
+			})
+		})
 	}
 }

@@ -69,17 +69,29 @@ func (d *downloads) run(ctx context.Context, key requestKey, load func(context.C
 	shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.timeout)
 	defer cancel()
 	var result downloadResult
+	var cached bool
 	select {
 	case d.slots <- struct{}{}:
-		result = load(shared)
-		<-d.slots
+		// Publish the result before the next queued request can take this slot.
+		defer func() { <-d.slots }()
+		d.mu.Lock()
+		cached = time.Now().Before(d.missing[key.resourceKey])
+		d.mu.Unlock()
+		if cached {
+			result.status = http.StatusNotFound
+		} else {
+			result = load(shared)
+		}
 	case <-shared.Done():
 		result.status = http.StatusGatewayTimeout
 	}
 
 	d.mu.Lock()
-	if result.status == http.StatusNotFound && d.ttl > 0 {
-		d.missing[key.resourceKey] = time.Now().Add(d.ttl)
+	if !cached && result.status == http.StatusNotFound && d.ttl > 0 {
+		// Concurrent GET and HEAD share the first unexpired 404.
+		if now := time.Now(); !now.Before(d.missing[key.resourceKey]) {
+			d.missing[key.resourceKey] = now.Add(d.ttl)
+		}
 	} else if result.status == http.StatusOK {
 		delete(d.missing, key.resourceKey)
 	}

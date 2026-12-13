@@ -34,25 +34,29 @@ func requestImage(t *testing.T, method string, source http.HandlerFunc) (*httpte
 }
 func requestLimitedImage(t *testing.T, method string, source http.HandlerFunc, limit int64) (*httptest.ResponseRecorder, string) {
 	t.Helper()
-	transport := localTransport(source)
+	srv, upload := testServer(t, source, fmt.Sprintf("max_bytes: %d\n", limit))
+	req := httptest.NewRequest(method, "http://shop.local"+imagePath+"?w=100", nil)
+	res := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(res, req)
+	return res, upload
+}
+
+func testServer(t *testing.T, source http.HandlerFunc, options string) (*http.Server, string) {
+	t.Helper()
 	dir := t.TempDir()
 	file := filepath.Join(dir, "config.yaml")
 	upload := filepath.Join(dir, "upload")
-	write(t, file, fmt.Sprintf("sites:\n  shop.local:\n    source: %s\n    upload: %s\n", "http://origin.local", upload))
+	write(t, file, options+fmt.Sprintf("sites:\n  shop.local:\n    source: %s\n    upload: %s\n", "http://origin.local", upload))
 	cfg, err := loadConfig(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cfg.close()
-	cfg.MaxBytes = limit
-	req := httptest.NewRequest(method, "http://shop.local"+imagePath+"?w=100", nil)
-	res := httptest.NewRecorder()
-	srv := newServer(cfg, transport)
+	t.Cleanup(cfg.close)
+	srv := newServer(cfg, localTransport(source))
 	if srv.Addr != "127.0.0.1:8090" {
 		t.Fatal(srv.Addr)
 	}
-	srv.Handler.ServeHTTP(res, req)
-	return res, upload
+	return srv, upload
 }
 
 func TestFirstGetReturnsAndStoresImage(t *testing.T) {
