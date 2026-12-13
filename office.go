@@ -45,23 +45,19 @@ func matchesBinaryOffice(ext string, r io.ReaderAt, size int64) bool {
 	}
 	switch ext {
 	case "doc":
-		return officeStreamHasPrefix(doc, "WordDocument", "\xec\xa5")
+		return hasOfficeStream(doc, "WordDocument")
 	case "xls":
-		return officeStreamHasPrefix(doc, "Workbook", "\x09\x08") ||
-			officeStreamHasPrefix(doc, "Book", "\x09\x08")
+		return hasOfficeStream(doc, "Workbook") || hasOfficeStream(doc, "Book")
 	case "ppt":
-		return officeStreamHasPrefix(doc, "Current User", "\x00\x00\xf6\x0f") &&
-			officeStreamHasPrefix(doc, "PowerPoint Document", "")
+		return hasOfficeStream(doc, "Current User") && hasOfficeStream(doc, "PowerPoint Document")
 	}
 	return false
 }
 
-func officeStreamHasPrefix(doc *mscfb.Reader, name, prefix string) bool {
+func hasOfficeStream(doc *mscfb.Reader, name string) bool {
 	for _, entry := range doc.File {
 		if len(entry.Path) == 0 && !entry.FileInfo().IsDir() && entry.Size > 0 && strings.EqualFold(entry.Name, name) {
-			data := make([]byte, max(1, len(prefix)))
-			_, err := io.ReadFull(entry, data)
-			return err == nil && strings.HasPrefix(string(data), prefix)
+			return true
 		}
 	}
 	return false
@@ -72,12 +68,10 @@ const (
 	strictNamespace  = "http://purl.oclc.org/ooxml/"
 )
 
-var openXMLMainParts = map[string]struct {
-	contentType, root, namespace string
-}{
-	"docx": {"wordprocessingml.document", "document", "wordprocessingml"},
-	"xlsx": {"spreadsheetml.sheet", "workbook", "spreadsheetml"},
-	"pptx": {"presentationml.presentation", "presentation", "presentationml"},
+var openXMLMainTypes = map[string]string{
+	"docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+	"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+	"pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
 }
 
 func matchesOpenXML(ext string, r io.ReaderAt, size int64) bool {
@@ -107,31 +101,7 @@ func matchesOpenXML(ext string, r io.ReaderAt, size int64) bool {
 		return false
 	}
 
-	want := openXMLMainParts[ext]
-	if officePartContentType(parts["[content_types].xml"], mainPart) != "application/vnd.openxmlformats-officedocument."+want.contentType+".main+xml" {
-		return false
-	}
-	return matchesOfficePartRoot(parts[mainPart], want.root, want.namespace)
-}
-
-func matchesOfficePartRoot(part *zip.File, name, namespace string) bool {
-	input, err := part.Open()
-	if err != nil {
-		return false
-	}
-	defer input.Close()
-	dec := officeXMLDecoder(io.LimitReader(input, 1<<20))
-	for {
-		token, err := dec.Token()
-		if err != nil {
-			return false
-		}
-		if root, ok := token.(xml.StartElement); ok {
-			return root.Name.Local == name &&
-				(root.Name.Space == openXMLNamespace+namespace+"/2006/main" ||
-					root.Name.Space == strictNamespace+namespace+"/main")
-		}
-	}
+	return officePartContentType(parts["[content_types].xml"], mainPart) == openXMLMainTypes[ext]
 }
 
 func officeMainPart(part *zip.File) string {
