@@ -10,12 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 )
 
 var version = "dev"
 
-const usage = "Usage: assets-downloader <init|validate|sites|serve|version> [--config FILE]"
+const usage = "Usage: assets-downloader <init|validate|sites|serve|version> [--config FILE] or assets-downloader nginx DOMAIN [--config FILE]"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -41,14 +42,22 @@ func execute(args []string, out, errOut io.Writer) error {
 		}
 		fmt.Fprintln(out, "assets-downloader", version)
 		return nil
-	case "init", "validate", "sites", "serve":
+	case "init", "validate", "sites", "serve", "nginx":
 	default:
 		return errors.New(usage)
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("config", "", "YAML configuration file")
-	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+	params := args[1:]
+	wantArgs := 0
+	if args[0] == "nginx" {
+		wantArgs = 1
+		if len(params) > 0 && !strings.HasPrefix(params[0], "-") {
+			params = append(slices.Clone(params[1:]), params[0])
+		}
+	}
+	if err := flags.Parse(params); err != nil || flags.NArg() != wantArgs {
 		return errors.New(usage)
 	}
 	if *file == "" {
@@ -79,6 +88,9 @@ func execute(args []string, out, errOut io.Writer) error {
 		return serveConfig(context.Background(), *file, cfg, ln, errOut, time.Second)
 	}
 	defer cfg.close()
+	if args[0] == "nginx" {
+		return writeNginx(out, cfg, flags.Arg(0))
+	}
 	if args[0] == "validate" {
 		fmt.Fprintf(out, "Configuration valid. Sites: %d\n", len(cfg.Sites))
 		return nil
