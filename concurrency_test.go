@@ -23,20 +23,23 @@ func TestSharedDownloadsRespectLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int32
 		release := make(chan struct{})
-		get := testDownloader(t, "1m", func(w http.ResponseWriter, r *http.Request) {
+		srv, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			<-release
 			w.Header().Set("Content-Type", "image/png")
 			fmt.Fprint(w, imageBytes)
-		})
+		}, "concurrency: 2\n")
 		paths := []string{"a.png?w=1", "a.png?w=2", "b.png", "c.png"}
 		results := make(chan *httptest.ResponseRecorder, len(paths))
 		for _, p := range paths {
-			go func() { results <- get(p) }()
+			go func() { results <- serveTestRequest(srv.Handler, "GET", "/upload/"+p) }()
 		}
 		synctest.Wait()
 		if n := calls.Load(); n != 2 {
 			t.Errorf("concurrent requests = %d, want 2", n)
+		}
+		if got := readStats(t, srv.Handler); got["active_downloads"] != 2 {
+			t.Error(got)
 		}
 		close(release)
 		for range paths {
@@ -44,6 +47,9 @@ func TestSharedDownloadsRespectLimit(t *testing.T) {
 			if r.Code != 200 || r.Body.String() != imageBytes {
 				t.Errorf("bad response: %v", r)
 			}
+		}
+		if got := readStats(t, srv.Handler); got["downloads"] != 3 || got["bytes_downloaded"] != 3*int64(len(imageBytes)) {
+			t.Error(got)
 		}
 		if n := calls.Load(); n != 3 {
 			t.Errorf("downloads = %d, want 3", n)

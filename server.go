@@ -24,10 +24,11 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 	if transport == nil {
 		transport = sourceTransport(cfg)
 	}
-	return httpServer(cfg.Listen, downloadHandler(cfg, transport))
+	return httpServer(cfg.Listen, downloadHandler(cfg, transport, newMonitor(io.Discard)))
 }
 
-func downloadHandler(cfg Config, transport http.RoundTripper) http.Handler {
+func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.Handler {
+	logger := m.logger(cfg)
 	clients := make(map[string]*http.Client)
 	pool := newDownloads(cfg)
 	aliases := make(map[string]string)
@@ -37,34 +38,28 @@ func downloadHandler(cfg Config, transport http.RoundTripper) http.Handler {
 			aliases[alias] = name
 		}
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	load := func(r *http.Request, host string, site Site) downloadResult {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
+			return downloadResult{status: http.StatusMethodNotAllowed}
 		}
-		host, _, _ := strings.Cut(r.Host, ":")
-		host = strings.ToLower(host)
-		if name, ok := aliases[host]; ok {
-			host = name
-		}
-		site := cfg.Sites[host]
 		dir, name, ok := site.destination(r.URL.Path)
 		if !ok {
-			w.WriteHeader(http.StatusNotFound)
-			return
+			return downloadResult{status: http.StatusNotFound}
 		}
 		target := strings.TrimRight(site.Source, "/") + r.URL.EscapedPath()
 		req, err := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
 		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			return
+			return downloadResult{status: http.StatusBadGateway}
 		}
 		req.Header.Set("Accept-Encoding", "identity")
 		site.authorize(req)
 		ext := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
 		key := requestKey{resourceKey{host, r.URL.Path}, r.Method}
-		result := pool.run(r.Context(), key, func(ctx context.Context) downloadResult {
+		return pool.run(r.Context(), key, func(ctx context.Context) (loaded downloadResult) {
+			if r.Method == http.MethodGet {
+				m.startDownload()
+				defer func() { m.finishDownload(loaded) }()
+			}
 			result := download(clients[host], req.WithContext(ctx), ext, cfg)
 			if result.status == http.StatusOK && r.Method == http.MethodGet {
 				if err := dir.saveCopy(name, result.data); err != nil {
@@ -73,6 +68,29 @@ func downloadHandler(cfg Config, transport http.RoundTripper) http.Handler {
 			}
 			return result
 		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" || r.URL.Path == "/stats" {
+			m.probe(w, r, len(cfg.Sites))
+			return
+		}
+		start := time.Now()
+		host, _, _ := strings.Cut(r.Host, ":")
+		host = strings.ToLower(host)
+		if name, ok := aliases[host]; ok {
+			host = name
+		}
+		site, known := cfg.Sites[host]
+		if !known {
+			host = "unknown"
+		}
+		log := logger.With("site", host, "path", r.URL.Path, "method", r.Method)
+		log.Debug("request started")
+		result := load(r, host, site)
+		m.record(r.Context(), log, start, result)
+		if result.status == http.StatusMethodNotAllowed {
+			w.Header().Set("Allow", "GET, HEAD")
+		}
 		if result.status != http.StatusOK {
 			w.WriteHeader(result.status)
 			return

@@ -2,8 +2,8 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"slices"
@@ -51,15 +51,18 @@ func (h *liveHandler) replace(next *activeConfig) {
 	}
 }
 
-func (h *liveHandler) install(cfg Config) {
+func (h *liveHandler) install(cfg Config, m *monitor) *slog.Logger {
+	logger := m.logger(cfg)
+	cfg.sharedWarnings(func(msg string) { logger.Warn(msg) })
 	tr := sourceTransport(cfg)
 	h.replace(&activeConfig{
-		handler: downloadHandler(cfg, tr),
+		handler: downloadHandler(cfg, tr, m),
 		close: func() {
 			tr.CloseIdleConnections()
 			cfg.close()
 		},
 	})
+	return logger
 }
 
 func listenHTTP(srv *http.Server, ln net.Listener) <-chan error {
@@ -70,7 +73,8 @@ func listenHTTP(srv *http.Server, ln net.Listener) <-chan error {
 
 func serveConfig(ctx context.Context, file string, cfg Config, ln net.Listener, out io.Writer, interval time.Duration) error {
 	var live liveHandler
-	live.install(cfg)
+	m := newMonitor(out)
+	logger := live.install(cfg, m)
 	defer live.replace(nil)
 	srv := httpServer(cfg.Listen, &live)
 	defer srv.Close()
@@ -104,14 +108,14 @@ func serveConfig(ctx context.Context, file string, cfg Config, ln net.Listener, 
 		}
 		if err != nil {
 			if err.Error() != lastError {
-				fmt.Fprintln(out, "Reload failed:", err)
+				logger.Error("reload failed", "error", err.Error())
 				lastError = err.Error()
 			}
 			continue
 		}
 		lastError = ""
-		next.warnSharedDirectories(out)
-		live.install(next)
+		logger = live.install(next, m)
+		logger.Info("configuration reloaded", "sites", len(next.Sites))
 		cfg = next
 		if replacement != nil {
 			ln.Close()

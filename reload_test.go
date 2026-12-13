@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -68,6 +69,19 @@ func TestServeReloadsSitesAndRecoversAfterInvalidConfig(t *testing.T) {
 	client := &http.Client{Timeout: 4 * time.Second}
 	defer client.CloseIdleConnections()
 	address := ln.Addr().String()
+	stats := func() statistics {
+		t.Helper()
+		res, err := client.Get("http://" + address + "/stats")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var snapshot statistics
+		if err := json.NewDecoder(res.Body).Decode(&snapshot); err != nil {
+			t.Fatal(err)
+		}
+		return snapshot
+	}
 	get := func(name string) int {
 		req, _ := http.NewRequest("GET", "http://"+address+"/upload/"+name, nil)
 		req.Host = "shop.local"
@@ -101,11 +115,22 @@ func TestServeReloadsSitesAndRecoversAfterInvalidConfig(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("download did not start")
 	}
+	before := stats()
+	if before.Active != 1 || before.Downloads != 1 || before.Sites != 1 {
+		t.Fatal(before)
+	}
 	write(t, extra, site+"    exclude: [/upload/]\n")
 	expect(404, "")
+	during := stats()
+	if during.Active != 1 || during.Downloads < before.Downloads {
+		t.Fatal(during)
+	}
 	unblock()
 	if code := <-slow; code != 200 {
 		t.Fatalf("in-flight request: %d", code)
+	}
+	if finished := stats(); finished.Active != 0 || finished.Downloads != during.Downloads+1 {
+		t.Fatal(finished)
 	}
 	write(t, extra, site)
 	expect(200, "")
@@ -131,4 +156,7 @@ func TestServeReloadsSitesAndRecoversAfterInvalidConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(404, "")
+	if after := stats(); after.Active != 0 || after.Downloads < 2 || after.Sites != 0 {
+		t.Fatal(after)
+	}
 }

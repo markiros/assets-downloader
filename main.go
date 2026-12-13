@@ -78,7 +78,6 @@ func execute(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
-	cfg.warnSharedDirectories(errOut)
 	if args[0] == "serve" {
 		ln, err := net.Listen("tcp", cfg.Listen)
 		if err != nil {
@@ -88,6 +87,7 @@ func execute(args []string, out, errOut io.Writer) error {
 		return serveConfig(context.Background(), *file, cfg, ln, errOut, time.Second)
 	}
 	defer cfg.close()
+	cfg.sharedWarnings(func(msg string) { fmt.Fprintln(errOut, "Warning:", msg) })
 	if args[0] == "nginx" {
 		return writeNginx(out, cfg, flags.Arg(0))
 	}
@@ -106,7 +106,7 @@ func execute(args []string, out, errOut io.Writer) error {
 	return nil
 }
 
-func (cfg Config) warnSharedDirectories(out io.Writer) {
+func (cfg Config) sharedWarnings(warn func(string)) {
 	owners := make(map[string]string)
 	for name, site := range cfg.Sites {
 		for _, root := range site.roots {
@@ -115,7 +115,7 @@ func (cfg Config) warnSharedDirectories(out io.Writer) {
 			if !seen {
 				owners[dir] = name
 			} else if cfg.Sites[owner].Source != site.Source {
-				fmt.Fprintf(out, "Warning: %s and %s share %q with different sources. The first published copy wins.\n", owner, name, dir)
+				warn(fmt.Sprintf("%s and %s share %q with different sources. The first published copy wins.", owner, name, dir))
 			}
 		}
 	}
