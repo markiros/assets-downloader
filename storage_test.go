@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"image"
+	"image/png"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
+
 	"testing"
 )
 
@@ -62,7 +66,7 @@ func TestRootLinkResolvedWhenLoadingConfig(t *testing.T) {
 func TestUnsafePathRejectedBeforeDownload(t *testing.T) {
 	dir := t.TempDir()
 	h := storageHandler(t, dir, func(http.ResponseWriter, *http.Request) { t.Error("unexpected source request") })
-	for _, p := range []string{"../outside.png", "%2e%2e/outside.png", "a%2f..%2f..%2foutside.png", "..%5Coutside.png", "abc%00.png", "a//test.png"} {
+	for _, p := range []string{"file.exe", "file.png.php", "../outside.png", "%2e%2e/outside.png", "a%2f..%2f..%2foutside.png", "..%5Coutside.png", "abc%00.png", "a//test.png"} {
 		if res := getResource(h, p); res.Code != 404 {
 			t.Errorf("%s: status %d", p, res.Code)
 		}
@@ -110,8 +114,17 @@ func TestConcurrentDownloadsPublishOneCompleteCopy(t *testing.T) {
 	dir := t.TempDir()
 	ready := make(chan struct{}, 2)
 	release := make(chan struct{})
-	first := strings.Repeat("a", 128<<10)
-	second := strings.Repeat("b", 128<<10)
+	largePNG := func(seed byte) string {
+		img := image.NewRGBA(image.Rect(0, 0, 256, 256))
+		rand.NewChaCha8([32]byte{seed}).Read(img.Pix)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+	first := largePNG(2)
+	second := largePNG(3)
 	results := make(chan int, 2)
 	for _, body := range []string{first, second} {
 		h := storageHandler(t, dir, func(w http.ResponseWriter, _ *http.Request) {

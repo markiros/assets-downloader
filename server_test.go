@@ -2,8 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -14,9 +17,22 @@ import (
 )
 
 const imagePath = "/upload/resize_cache/a/100_100/photo.png"
-const imageBytes = "\x89PNG\r\n\x1a\n\x00\xff"
+
+var imageBytes = testPNG(1)
+
+func testPNG(width int) string {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, width, 1))); err != nil {
+		panic(err)
+	}
+	return buf.String()
+}
 
 func requestImage(t *testing.T, method string, source http.HandlerFunc) (*httptest.ResponseRecorder, string) {
+	t.Helper()
+	return requestLimitedImage(t, method, source, 50<<20)
+}
+func requestLimitedImage(t *testing.T, method string, source http.HandlerFunc, limit int64) (*httptest.ResponseRecorder, string) {
 	t.Helper()
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
 		if addr != "origin.local:80" {
@@ -36,6 +52,7 @@ func requestImage(t *testing.T, method string, source http.HandlerFunc) (*httpte
 		t.Fatal(err)
 	}
 	defer cfg.close()
+	cfg.MaxBytes = limit
 	req := httptest.NewRequest(method, "http://shop.local"+imagePath+"?w=100", nil)
 	res := httptest.NewRecorder()
 	srv := newServer(cfg, transport)
@@ -94,7 +111,8 @@ func TestMissingOrInterruptedImageLeavesNoCopy(t *testing.T) {
 		{"missing", 404, http.NotFound},
 		{"interrupted", 502, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Length", "128")
-			fmt.Fprint(w, "partial")
+			w.Header().Set("Content-Type", "image/png")
+			fmt.Fprint(w, imageBytes)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -142,5 +160,60 @@ func assertNoUpload(t *testing.T, upload string) {
 	t.Helper()
 	if _, err := os.Stat(upload); !os.IsNotExist(err) {
 		t.Fatalf("unexpected upload directory, stat error %v", err)
+	}
+}
+
+func TestInvalidImageLeavesNoCopy(t *testing.T) {
+	for _, tc := range []struct{ name, typ, body string }{
+		{"wrong MIME", "image/jpeg", imageBytes},
+		{"HTML", "image/png", "<!doctype html><html></html>"},
+		{"executable", "image/png", "MZ\x90\x00"},
+		{"invalid PNG", "image/png", "\x89PNG\r\n\x1a\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, upload := requestImage(t, "GET", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.typ)
+				io.WriteString(w, tc.body)
+			})
+			if res.Code != 502 {
+				t.Errorf("status %d", res.Code)
+			}
+			assertNoUpload(t, upload)
+		})
+	}
+}
+
+func TestDownloadSizeBoundary(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, extra := range []string{"", "x"} {
+			t.Run(fmt.Sprintf("stream=%t/extra=%d", stream, len(extra)), func(t *testing.T) {
+				res, upload := requestLimitedImage(t, "GET", func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "image/png")
+					if stream {
+						w.(http.Flusher).Flush()
+					}
+					io.WriteString(w, imageBytes+extra)
+				}, int64(len(imageBytes)))
+				if extra != "" {
+					if res.Code != 413 {
+						t.Errorf("status %d", res.Code)
+					}
+					assertNoUpload(t, upload)
+				} else if res.Code != 200 || res.Body.String() != imageBytes {
+					t.Errorf("unexpected response %d", res.Code)
+				}
+			})
+		}
+	}
+}
+
+func TestSVGRequiresSingleSVGRoot(t *testing.T) {
+	if !matchesType("svg", "image/svg+xml; charset=utf-8") || !matchesImage("svg", []byte(`<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><path/></svg>`)) {
+		t.Fatal("valid SVG rejected")
+	}
+	for _, body := range []string{"<html><svg/></html>", "<svg/><html/>", "<svg>", "MZ<svg/>"} {
+		if matchesImage("svg", []byte(body)) {
+			t.Errorf("accepted %q", body)
+		}
 	}
 }

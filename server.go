@@ -1,12 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"io/fs"
 	"net"
 	"net/http"
-
 	"path"
 	"slices"
 	"strconv"
@@ -15,7 +15,12 @@ import (
 )
 
 func newServer(cfg Config, transport http.RoundTripper) *http.Server {
-	client := &http.Client{Transport: transport, Timeout: cfg.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if transport == nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.DialContext = (&net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext
+		transport = tr
+	}
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -36,47 +41,23 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 			return
 		}
 		req.Header.Set("Accept-Encoding", "identity")
-		resp, err := client.Do(req)
-		if err != nil {
-			var networkError net.Error
-			if errors.As(err, &networkError) && networkError.Timeout() {
-				w.WriteHeader(http.StatusGatewayTimeout)
-				return
-			}
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == 404 {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		if resp.StatusCode != 200 {
-			w.WriteHeader(http.StatusBadGateway)
+		ext := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
+		result := download(client, req, ext, cfg)
+		if result.status != http.StatusOK {
+			w.WriteHeader(result.status)
 			return
 		}
 		if r.Method == http.MethodHead {
-			copyHeaders(w, resp)
+			copyHeaders(w, result.header)
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, cfg.MaxBytes))
-		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		if int64(len(data)) == cfg.MaxBytes {
-			var extra [1]byte
-			if _, err := io.ReadFull(resp.Body, extra[:]); err != io.EOF {
-				w.WriteHeader(http.StatusRequestEntityTooLarge)
-				return
-			}
-		}
+		data := result.data
 		if err := dir.saveCopy(name, data); err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		copyHeaders(w, resp)
+		copyHeaders(w, result.header)
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.Write(data)
 	})
@@ -90,7 +71,7 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 
 func (site Site) destination(p string) (storageRoot, string, bool) {
 	ext := strings.ToLower(strings.TrimPrefix(path.Ext(p), "."))
-	if !fs.ValidPath(strings.TrimPrefix(p, "/")) || strings.ContainsAny(p, "\\\x00") || !slices.Contains(site.Extensions, ext) {
+	if !fs.ValidPath(strings.TrimPrefix(p, "/")) || strings.ContainsAny(p, "\\\x00") || imageTypes[ext] == "" || !slices.Contains(site.Extensions, ext) {
 		return storageRoot{}, "", false
 	}
 	for _, prefix := range site.Exclude {
@@ -107,10 +88,77 @@ func (site Site) destination(p string) (storageRoot, string, bool) {
 	return site.roots[section], strings.TrimPrefix(p, section), section != ""
 }
 
-func copyHeaders(w http.ResponseWriter, resp *http.Response) {
+func copyHeaders(w http.ResponseWriter, header http.Header) {
 	for _, key := range []string{"Content-Type", "Content-Length", "ETag", "Last-Modified", "Cache-Control", "Content-Encoding", "Content-Disposition"} {
-		if value := resp.Header.Get(key); value != "" {
+		if value := header.Get(key); value != "" {
 			w.Header().Set(key, value)
 		}
 	}
+}
+
+type downloadResult struct {
+	status int
+	header http.Header
+	data   []byte
+}
+
+func download(client *http.Client, req *http.Request, ext string, cfg Config) downloadResult {
+	ctx, cancel := context.WithTimeout(req.Context(), cfg.Timeout)
+	defer cancel()
+	req = req.WithContext(ctx)
+	for attempt := 0; ; attempt++ {
+		result, err := fetchImage(client, req, ext, cfg.MaxBytes)
+		if err == nil {
+			return result
+		}
+		if ctx.Err() != nil || attempt >= cfg.Retries {
+			var networkError net.Error
+			if ctx.Err() == context.DeadlineExceeded || errors.As(err, &networkError) && networkError.Timeout() {
+				return downloadResult{status: http.StatusGatewayTimeout}
+			}
+			return downloadResult{status: http.StatusBadGateway}
+		}
+	}
+}
+
+// Only transport and body read failures are eligible for another attempt.
+func fetchImage(client *http.Client, req *http.Request, ext string, limit int64) (downloadResult, error) {
+	resp, err := client.Do(req)
+	if err != nil {
+		return downloadResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return downloadResult{status: http.StatusNotFound}, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return downloadResult{status: http.StatusBadGateway}, nil
+	}
+	if resp.ContentLength > limit {
+		return downloadResult{status: http.StatusRequestEntityTooLarge}, nil
+	}
+	if !matchesType(ext, resp.Header.Get("Content-Type")) {
+		return downloadResult{status: http.StatusBadGateway}, nil
+	}
+	result := downloadResult{status: http.StatusOK, header: resp.Header}
+	if req.Method == http.MethodHead {
+		return result, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return downloadResult{}, err
+	}
+	if int64(len(data)) == limit {
+		var extra [1]byte
+		if n, err := io.ReadFull(resp.Body, extra[:]); n > 0 {
+			return downloadResult{status: http.StatusRequestEntityTooLarge}, nil
+		} else if err != io.EOF {
+			return downloadResult{}, err
+		}
+	}
+	if !matchesImage(ext, data) {
+		return downloadResult{status: http.StatusBadGateway}, nil
+	}
+	result.data = data
+	return result, nil
 }
