@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -38,36 +39,44 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 			aliases[alias] = name
 		}
 	}
-	load := func(r *http.Request, host string, site Site) downloadResult {
+	load := func(r *http.Request, host string, site Site) (downloadResult, *os.File) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			return downloadResult{status: http.StatusMethodNotAllowed}
+			return downloadResult{status: http.StatusMethodNotAllowed}, nil
 		}
 		dir, name, ok := site.destination(r.URL.Path)
 		if !ok {
-			return downloadResult{status: http.StatusNotFound}
+			return downloadResult{status: http.StatusNotFound}, nil
+		}
+		ext := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
+		if r.Method == http.MethodGet {
+			if result, copy := openCopyResponse(dir, name, ext); copy != nil {
+				return result, copy
+			}
 		}
 		target := strings.TrimRight(site.Source, "/") + r.URL.EscapedPath()
 		req, err := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
 		if err != nil {
-			return downloadResult{status: http.StatusBadGateway}
+			return downloadResult{status: http.StatusBadGateway}, nil
 		}
 		req.Header.Set("Accept-Encoding", "identity")
 		site.authorize(req)
-		ext := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
 		key := requestKey{resourceKey{host, r.URL.Path}, r.Method}
-		return pool.run(r.Context(), key, site.Timeout, func(ctx context.Context) (loaded downloadResult) {
+		result := pool.run(r.Context(), key, site.Timeout, func(ctx context.Context) (loaded downloadResult) {
 			if r.Method == http.MethodGet {
+				copy, _, err := dir.openCopy(name)
+				if err == nil {
+					copy.Close()
+					return downloadResult{status: http.StatusOK}
+				}
 				m.startDownload()
 				defer func() { m.finishDownload(loaded) }()
 			}
-			result := download(clients[host], req.WithContext(ctx), ext, site.MaxBytes, cfg.Retries)
-			if result.status == http.StatusOK && r.Method == http.MethodGet {
-				if err := dir.saveCopy(name, result.data); err != nil {
-					return downloadResult{status: http.StatusInternalServerError}
-				}
-			}
-			return result
+			return download(clients[host], req.WithContext(ctx), ext, dir, name, site.MaxBytes, cfg.Retries)
 		})
+		if r.Method == http.MethodGet && result.status == http.StatusOK {
+			return openCopyResponse(dir, name, ext)
+		}
+		return result, nil
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" || r.URL.Path == "/stats" {
@@ -86,7 +95,7 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 		}
 		log := logger.With("site", host, "path", r.URL.Path, "method", r.Method)
 		log.Debug("request started")
-		result := load(r, host, site)
+		result, copy := load(r, host, site)
 		m.record(r.Context(), log, start, result)
 		if result.status == http.StatusMethodNotAllowed {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -95,16 +104,29 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 			w.WriteHeader(result.status)
 			return
 		}
-		if r.Method == http.MethodHead {
-			copyHeaders(w, result.header)
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		data := result.data
 		copyHeaders(w, result.header)
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		w.Write(data)
+		w.WriteHeader(http.StatusOK)
+		if copy != nil {
+			defer copy.Close()
+			io.CopyN(w, copy, result.size)
+		}
 	})
+}
+
+func openCopyResponse(dir storageRoot, name, ext string) (downloadResult, *os.File) {
+	copy, info, err := dir.openCopy(name)
+	if err != nil {
+		return downloadResult{status: http.StatusInternalServerError}, nil
+	}
+	return downloadResult{
+		status: http.StatusOK,
+		size:   info.Size(),
+		header: http.Header{
+			"Content-Type":   {imageTypes[ext]},
+			"Content-Length": {strconv.FormatInt(info.Size(), 10)},
+			"Last-Modified":  {info.ModTime().UTC().Format(http.TimeFormat)},
+		},
+	}, copy
 }
 
 func httpServer(addr string, handler http.Handler) *http.Server {
@@ -171,13 +193,13 @@ func copyHeaders(w http.ResponseWriter, header http.Header) {
 type downloadResult struct {
 	status int
 	header http.Header
-	data   []byte
+	size   int64
 }
 
-func download(client *http.Client, req *http.Request, ext string, maxBytes int64, retries int) downloadResult {
+func download(client *http.Client, req *http.Request, ext string, dir storageRoot, name string, maxBytes int64, retries int) downloadResult {
 	ctx := req.Context()
 	for attempt := 0; ; attempt++ {
-		result, err := fetchImage(client, req, ext, maxBytes)
+		result, err := fetchImage(client, req, ext, dir, name, maxBytes)
 		if err == nil {
 			return result
 		}
@@ -192,7 +214,7 @@ func download(client *http.Client, req *http.Request, ext string, maxBytes int64
 }
 
 // Only transport and body read failures are eligible for another attempt.
-func fetchImage(client *http.Client, req *http.Request, ext string, limit int64) (downloadResult, error) {
+func fetchImage(client *http.Client, req *http.Request, ext string, dir storageRoot, name string, limit int64) (downloadResult, error) {
 	resp, err := client.Do(req)
 	if err != nil {
 		return downloadResult{}, err
@@ -210,15 +232,23 @@ func fetchImage(client *http.Client, req *http.Request, ext string, limit int64)
 	if !matchesType(ext, resp.Header.Get("Content-Type")) {
 		return downloadResult{status: http.StatusBadGateway}, nil
 	}
-	result := downloadResult{status: http.StatusOK, header: resp.Header}
 	if req.Method == http.MethodHead {
-		return result, nil
+		return downloadResult{status: http.StatusOK, header: resp.Header}, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	stage, err := dir.stageCopy()
+	if err != nil {
+		return downloadResult{status: http.StatusInternalServerError}, nil
+	}
+	defer stage.discard()
+	writer := downloadWriter{file: stage.file}
+	size, err := io.Copy(&writer, io.LimitReader(resp.Body, limit))
+	if writer.err != nil {
+		return downloadResult{status: http.StatusInternalServerError}, nil
+	}
 	if err != nil {
 		return downloadResult{}, err
 	}
-	if int64(len(data)) == limit {
+	if size == limit {
 		var extra [1]byte
 		if n, err := io.ReadFull(resp.Body, extra[:]); n > 0 {
 			return downloadResult{status: http.StatusRequestEntityTooLarge}, nil
@@ -226,9 +256,42 @@ func fetchImage(client *http.Client, req *http.Request, ext string, limit int64)
 			return downloadResult{}, err
 		}
 	}
-	if !matchesImage(ext, data) {
+	ctx := req.Context()
+	valid := matchesImage(ext, downloadReader{ctx, io.NewSectionReader(stage.file, 0, size)}, size)
+	if err := ctx.Err(); err != nil {
+		return downloadResult{}, err
+	}
+	if !valid {
 		return downloadResult{status: http.StatusBadGateway}, nil
 	}
-	result.data = data
-	return result, nil
+	if err := dir.publishCopy(ctx, &stage, name, size); err != nil {
+		if err := ctx.Err(); err != nil {
+			return downloadResult{}, err
+		}
+		return downloadResult{status: http.StatusInternalServerError}, nil
+	}
+	return downloadResult{status: http.StatusOK, size: size}, nil
+}
+
+type downloadWriter struct {
+	file *os.File
+	err  error
+}
+
+func (w *downloadWriter) Write(data []byte) (int, error) {
+	n, err := w.file.Write(data)
+	w.err = err
+	return n, err
+}
+
+type downloadReader struct {
+	context.Context
+	io.Reader
+}
+
+func (r downloadReader) Read(data []byte) (int, error) {
+	if err := r.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(data)
 }

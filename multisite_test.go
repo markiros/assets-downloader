@@ -104,23 +104,40 @@ func TestSharedLinksWarnAndKeepFirstPublishedCopy(t *testing.T) {
 			close(started)
 			<-release
 			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("ETag", "\"discarded\"")
+			w.Header().Set("Content-Disposition", "attachment; filename=discarded.png")
 			io.WriteString(w, second)
 			return
 		}
 		serveImage(w, r)
 	})
-	done := make(chan int, 1)
-	go func() { done <- siteGet(h, "a.local/upload/x.png") }()
+	get := func(host string) *httptest.ResponseRecorder {
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, httptest.NewRequest("GET", "http://"+host+"/upload/x.png", nil))
+		return res
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- get("a.local") }()
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
 		close(release)
 		t.Fatal("first request did not start")
 	}
-	code := siteGet(h, "b.local/upload/x.png")
+	winner := get("b.local")
 	close(release)
-	if slow := <-done; slow != 200 || code != 200 {
-		t.Fatalf("responses %d %d", slow, code)
+	for _, response := range []*httptest.ResponseRecorder{winner, <-done} {
+		if response.Code != 200 || response.Body.String() != imageBytes {
+			t.Errorf("response %d, body size %d, want the first published copy (%d bytes)", response.Code, response.Body.Len(), len(imageBytes))
+		}
+		if got := response.Header().Get("Content-Length"); got != fmt.Sprint(len(imageBytes)) {
+			t.Errorf("Content-Length = %q, want %d", got, len(imageBytes))
+		}
+		for _, header := range []string{"Content-Type", "Content-Length", "Last-Modified", "ETag", "Content-Disposition"} {
+			if response.Header().Get(header) != winner.Header().Get(header) {
+				t.Errorf("%s = %q, want %q", header, response.Header().Get(header), winner.Header().Get(header))
+			}
+		}
 	}
 	if data, err := os.ReadFile(dir + "/x.png"); err != nil || string(data) != imageBytes {
 		t.Fatalf("first copy lost: %v", err)

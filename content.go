@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/xml"
@@ -21,8 +22,7 @@ func matchesType(ext, header string) bool {
 	return err == nil && (typ == imageTypes[ext] || ext == "ico" && typ == "image/x-icon")
 }
 
-func matchesImage(ext string, data []byte) bool {
-	r := bytes.NewReader(data)
+func matchesImage(ext string, r io.Reader, size int64) bool {
 	switch ext {
 	case "jpg", "jpeg":
 		_, err := jpeg.DecodeConfig(r)
@@ -34,45 +34,57 @@ func matchesImage(ext string, data []byte) bool {
 		_, err := gif.DecodeConfig(r)
 		return err == nil
 	case "svg":
-		return validSVG(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
+		input := bufio.NewReader(r)
+		if prefix, _ := input.Peek(3); string(prefix) == "\xef\xbb\xbf" {
+			input.Discard(3)
+		}
+		return validSVG(input)
 	case "webp":
-		if len(data) < 20 || string(data[:4]) != "RIFF" || int(binary.LittleEndian.Uint32(data[4:]))+8 != len(data) || string(data[8:12]) != "WEBP" {
+		var data [26]byte
+		if _, err := io.ReadFull(r, data[:min(size, int64(len(data)))]); err != nil ||
+			size < 20 || string(data[:4]) != "RIFF" || int64(binary.LittleEndian.Uint32(data[4:]))+8 != size || string(data[8:12]) != "WEBP" {
 			return false
 		}
-		size := int(binary.LittleEndian.Uint32(data[16:]))
-		if size < 5 || size > len(data)-20 {
+		chunkSize := int64(binary.LittleEndian.Uint32(data[16:]))
+		if chunkSize < 5 || chunkSize > size-20 {
 			return false
 		}
 		switch string(data[12:16]) {
 		case "VP8 ":
-			return size >= 10 && string(data[23:26]) == "\x9d\x01\x2a"
+			return chunkSize >= 10 && string(data[23:26]) == "\x9d\x01\x2a"
 		case "VP8L":
 			return data[20] == 0x2f
 		case "VP8X":
-			return size == 10 && len(data) > 30
+			return chunkSize == 10 && size > 30
 		}
 	case "ico":
-		if len(data) < 22 || string(data[:4]) != "\x00\x00\x01\x00" {
+		var data [22]byte
+		if _, err := io.ReadFull(r, data[:]); err != nil || string(data[:4]) != "\x00\x00\x01\x00" {
 			return false
 		}
-		count := int(binary.LittleEndian.Uint16(data[4:]))
-		size := int(binary.LittleEndian.Uint32(data[14:]))
-		offset := int(binary.LittleEndian.Uint32(data[18:]))
-		return count > 0 && offset >= 6+16*count && size > 0 && offset < len(data) && offset <= len(data)-size
+		count := int64(binary.LittleEndian.Uint16(data[4:]))
+		imageSize := int64(binary.LittleEndian.Uint32(data[14:]))
+		offset := int64(binary.LittleEndian.Uint32(data[18:]))
+		return count > 0 && offset >= 6+16*count && imageSize > 0 && offset < size && offset <= size-imageSize
 	case "avif":
-		if len(data) < 16 || string(data[4:8]) != "ftyp" {
+		input := bufio.NewReader(r)
+		var data [16]byte
+		if _, err := io.ReadFull(input, data[:]); err != nil || string(data[4:8]) != "ftyp" {
 			return false
 		}
-		end := int(binary.BigEndian.Uint32(data))
-		if end < 16 || end%4 != 0 || end > len(data)-8 {
+		end := int64(binary.BigEndian.Uint32(data[:]))
+		if end < 16 || end%4 != 0 || end > size-8 {
 			return false
 		}
-		for i := 8; i < end; i += 4 {
-			if i == 12 {
-				continue
-			} // Minor version, not a brand.
-			switch string(data[i : i+4]) {
-			case "avif", "avis":
+		if string(data[8:12]) == "avif" || string(data[8:12]) == "avis" {
+			return true
+		}
+		var brand [4]byte
+		for i := int64(16); i < end; i += 4 {
+			if _, err := io.ReadFull(input, brand[:]); err != nil {
+				return false
+			}
+			if string(brand[:]) == "avif" || string(brand[:]) == "avis" {
 				return true
 			}
 		}

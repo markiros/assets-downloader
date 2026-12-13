@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // Pin the nearest existing directory so HEAD never needs to create a section.
@@ -50,9 +53,11 @@ func (cfg Config) close() {
 
 // Open one component at a time. Compare identities after opening so a
 // concurrent symlink replacement cannot redirect the next operation.
-func openChild(parent *os.Root, name string) (*os.Root, error) {
-	if err := parent.Mkdir(name, 0755); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
+func openChild(parent *os.Root, name string, create bool) (*os.Root, error) {
+	if create {
+		if err := parent.Mkdir(name, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
 	}
 	child, err := parent.OpenRoot(name)
 	if err != nil {
@@ -71,13 +76,13 @@ func openChild(parent *os.Root, name string) (*os.Root, error) {
 	return child, nil
 }
 
-func (dir storageRoot) openSection() (*os.Root, error) {
+func (dir storageRoot) openSection(create bool) (*os.Root, error) {
 	root := dir.anchor
 	for component := range strings.SplitSeq(dir.relative, "/") {
 		if component == "." {
 			continue
 		}
-		next, err := openChild(root, component)
+		next, err := openChild(root, component, create)
 		if root != dir.anchor {
 			root.Close()
 		}
@@ -89,32 +94,107 @@ func (dir storageRoot) openSection() (*os.Root, error) {
 	return root, nil
 }
 
-func (dir storageRoot) saveCopy(name string, data []byte) error {
-	root, err := dir.openSection()
+func (dir storageRoot) openCopy(name string) (*os.File, os.FileInfo, error) {
+	root, err := dir.openSection(false)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if root != dir.anchor {
 		defer root.Close()
 	}
-	if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
-		return err
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
 	}
-	// Stage in the section root and resolve the destination again at publication.
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	entry, err := root.Lstat(name)
+	if err != nil || !entry.Mode().IsRegular() || !os.SameFile(info, entry) {
+		f.Close()
+		return nil, nil, errors.New("resource copy changed or is not a regular file")
+	}
+	return f, info, nil
+}
 
-	tmp := ".download-" + rand.Text()
-	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+type stagedCopy struct {
+	root      *os.Root
+	file      *os.File
+	name      string
+	closeRoot bool
+}
+
+func newStagedCopy(root *os.Root) (stagedCopy, error) {
+	name := ".download-" + rand.Text()
+	file, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0644)
+	return stagedCopy{root: root, file: file, name: name}, err
+}
+
+func (dir storageRoot) stageCopy() (stagedCopy, error) {
+	root, err := dir.openSection(false)
+	if errors.Is(err, os.ErrNotExist) {
+		// Defer creating the section until there is a validated resource.
+		root, err = dir.anchor, nil
+	}
+	if err != nil {
+		return stagedCopy{}, err
+	}
+	stage, err := newStagedCopy(root)
+	stage.closeRoot = root != dir.anchor
+	if err != nil && stage.closeRoot {
+		root.Close()
+	}
+	return stage, err
+}
+
+func (stage *stagedCopy) discard() {
+	if stage.file != nil {
+		stage.file.Close()
+	}
+	stage.root.Remove(stage.name)
+	if stage.closeRoot {
+		stage.root.Close()
+	}
+}
+
+func (dir storageRoot) publishCopy(ctx context.Context, stage *stagedCopy, name string, size int64) error {
+	if stage.root != dir.anchor || dir.relative == "." {
+		return stage.publish(ctx, name)
+	}
+	root, err := dir.openSection(true)
 	if err != nil {
 		return err
 	}
-	defer root.Remove(tmp)
-	_, err = f.Write(data)
-	if err = errors.Join(err, f.Close()); err != nil {
+	defer root.Close()
+	// Link within the section even if it now resides on a different filesystem.
+	local, err := newStagedCopy(root)
+	if err != nil {
 		return err
 	}
-	err = root.Link(tmp, name)
+	defer local.discard()
+	if _, err := io.CopyN(local.file, downloadReader{ctx, io.NewSectionReader(stage.file, 0, size)}, size); err != nil {
+		return err
+	}
+	return local.publish(ctx, name)
+}
+
+func (stage *stagedCopy) publish(ctx context.Context, name string) error {
+	err := stage.file.Close()
+	stage.file = nil
+	if err != nil {
+		return err
+	}
+	if err := stage.root.MkdirAll(path.Dir(name), 0755); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err = stage.root.Link(stage.name, name)
 	if errors.Is(err, os.ErrExist) {
-		if info, statErr := root.Lstat(name); statErr == nil && info.Mode().IsRegular() {
+		if info, statErr := stage.root.Lstat(name); statErr == nil && info.Mode().IsRegular() {
 			return nil
 		}
 	}

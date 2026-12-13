@@ -232,9 +232,6 @@ sites:
 		defer res.Body.Close()
 		body, err := io.ReadAll(res.Body)
 		want := imageBytes
-		if host == "other.local" {
-			want = testPNG(2)
-		}
 		if method == "HEAD" {
 			want = ""
 		}

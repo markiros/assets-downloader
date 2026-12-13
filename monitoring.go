@@ -94,7 +94,7 @@ func (m *monitor) finishDownload(result downloadResult) {
 	m.stats.Active--
 	if result.status == http.StatusOK {
 		m.stats.Downloads++
-		m.stats.Bytes += int64(len(result.data))
+		m.stats.Bytes += result.size
 	}
 }
 
@@ -112,5 +112,5 @@ func (m *monitor) record(ctx context.Context, log *slog.Logger, start time.Time,
 		m.stats.Errors++
 		m.mu.Unlock()
 	}
-	log.Log(ctx, level, "request completed", "result", result.status, "size", len(result.data), "duration_ms", time.Since(start).Milliseconds())
+	log.Log(ctx, level, "request completed", "result", result.status, "size", result.size, "duration_ms", time.Since(start).Milliseconds())
 }

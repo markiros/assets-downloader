@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -179,6 +180,7 @@ func TestInvalidImageLeavesNoCopy(t *testing.T) {
 				t.Errorf("status %d", res.Code)
 			}
 			assertNoUpload(t, upload)
+			assertEntryCount(t, filepath.Dir(upload), 1)
 		})
 	}
 }
@@ -199,6 +201,7 @@ func TestDownloadAcceptsExactLimitAndRejectsOneExtraByte(t *testing.T) {
 						t.Errorf("status %d", res.Code)
 					}
 					assertNoUpload(t, upload)
+					assertEntryCount(t, filepath.Dir(upload), 1)
 				} else if res.Code != 200 || res.Body.String() != imageBytes {
 					t.Errorf("unexpected response %d", res.Code)
 				}
@@ -208,11 +211,12 @@ func TestDownloadAcceptsExactLimitAndRejectsOneExtraByte(t *testing.T) {
 }
 
 func TestSVGRequiresSingleSVGRoot(t *testing.T) {
-	if !matchesType("svg", "image/svg+xml; charset=utf-8") || !matchesImage("svg", []byte(`<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><path/></svg>`)) {
+	matchesSVG := func(body string) bool { return matchesImage("svg", strings.NewReader(body), int64(len(body))) }
+	if !matchesType("svg", "image/svg+xml; charset=utf-8") || !matchesSVG(`<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><path/></svg>`) {
 		t.Fatal("valid SVG rejected")
 	}
 	for _, body := range []string{"<html><svg/></html>", "<svg/><html/>", "<svg>", "MZ<svg/>"} {
-		if matchesImage("svg", []byte(body)) {
+		if matchesSVG(body) {
 			t.Errorf("accepted %q", body)
 		}
 	}

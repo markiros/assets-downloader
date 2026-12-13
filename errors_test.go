@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,9 @@ func TestDownloadFailuresReturnExpectedStatusAndRetryCount(t *testing.T) {
 		{"timeout during body", "timeout: 200ms", 504, 1},
 		{"interrupted then success", "", 200, 2},
 		{"connection closed", "", 502, 2},
+		{"interrupted body", "", 502, 2},
+		{"invalid image", "", 502, 1},
+		{"oversized body", "max_bytes: 6", 413, 1},
 		{"no retries", "retries: 0", 502, 1},
 		{"extra retries", "retries: 2", 502, 3},
 		{"missing", "", 404, 1},
@@ -33,17 +37,22 @@ func TestDownloadFailuresReturnExpectedStatusAndRetryCount(t *testing.T) {
 				case "timeout before headers", "timeout during body":
 					if tc.name == "timeout during body" {
 						w.Header().Set("Content-Type", "image/png")
+						fmt.Fprint(w, "partial")
 						w.(http.Flusher).Flush()
 					}
 					<-r.Context().Done()
-				case "interrupted then success":
-					if n == 1 {
+				case "interrupted then success", "interrupted body":
+					if n == 1 || tc.name == "interrupted body" {
 						w.Header().Set("Content-Length", "1024")
 						w.Header().Set("Content-Type", "image/png")
 						fmt.Fprint(w, "partial")
 						return
 					}
 					serveImage(w, r)
+				case "invalid image", "oversized body":
+					w.Header().Set("Content-Type", "image/png")
+					w.(http.Flusher).Flush()
+					fmt.Fprint(w, "<html>error</html>")
 				case "missing":
 					http.NotFound(w, r)
 				case "unavailable":
@@ -71,9 +80,11 @@ func TestDownloadFailuresReturnExpectedStatusAndRetryCount(t *testing.T) {
 				t.Fatalf("status %d, calls %d", res.Code, calls.Load())
 			}
 			if tc.status == 200 {
-				if res.Body.String() != imageBytes {
-					t.Fatal("unexpected response after retry")
+				copy, err := os.ReadFile(filepath.Join(dir, "images", "photo.png"))
+				if res.Body.String() != imageBytes || err != nil || string(copy) != imageBytes {
+					t.Fatalf("unexpected response or saved copy after retry, read error %v", err)
 				}
+				assertEntryCount(t, dir, 1)
 			} else if tc.status != 500 {
 				assertEntryCount(t, dir, 0)
 			}

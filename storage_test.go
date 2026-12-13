@@ -2,16 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 )
 
 func storageHandler(t *testing.T, dir string, source http.HandlerFunc) http.Handler {
@@ -78,13 +82,15 @@ func TestNestedLinksCannotEscapeSection(t *testing.T) {
 	h := storageHandler(t, dir, serveImage)
 	linkDirectory(t, other, filepath.Join(dir, "escape"))
 	linkDirectory(t, filepath.Join(other, "target.png"), filepath.Join(dir, "file.png"))
-	for _, p := range []string{"escape/a/test.png", "file.png"} {
+	write(t, filepath.Join(dir, "original.png"), imageBytes)
+	linkDirectory(t, "original.png", filepath.Join(dir, "alias.png"))
+	for _, p := range []string{"escape/a/test.png", "file.png", "alias.png"} {
 		if res := getResource(h, p); res.Code != 500 {
 			t.Errorf("%s: status %d", p, res.Code)
 		}
 	}
 	assertEntryCount(t, other, 0)
-	assertEntryCount(t, dir, 2)
+	assertEntryCount(t, dir, 4)
 }
 
 func assertEntryCount(t *testing.T, dir string, want int) {
@@ -155,9 +161,11 @@ func TestExistingCopySurvivesDownload(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "file.png")
 	write(t, file, "original")
-	h := storageHandler(t, dir, serveImage)
-	if res := getResource(h, "file.png"); res.Code != 200 {
-		t.Fatal(res.Code)
+	h := storageHandler(t, dir, func(http.ResponseWriter, *http.Request) {
+		t.Error("existing copy triggered a source request")
+	})
+	if res := getResource(h, "file.png"); res.Code != 200 || res.Body.String() != "original" {
+		t.Fatalf("status %d, response %q", res.Code, res.Body.String())
 	}
 	data, err := os.ReadFile(file)
 	if err != nil || string(data) != "original" {
@@ -167,4 +175,86 @@ func TestExistingCopySurvivesDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertEntryCount(t, dir, 0)
+}
+
+func TestGETWritesTemporaryFileBeforeSourceFinishes(t *testing.T) {
+	chunk := strings.Repeat(imageBytes, 1024)
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		srv, upload := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "image/png")
+			io.WriteString(w, chunk)
+			w.(http.Flusher).Flush()
+			<-release
+			io.WriteString(w, chunk)
+		}, "")
+		if err := os.Mkdir(upload, 0755); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- getResource(srv.Handler, "file.png") }()
+		synctest.Wait()
+		entries, err := os.ReadDir(upload)
+		if err != nil || len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".download-") {
+			t.Errorf("expected a temporary file before publication, entries %v, error %v", entries, err)
+		} else if data, err := os.ReadFile(filepath.Join(upload, entries[0].Name())); err != nil || len(data) == 0 || !strings.HasPrefix(chunk, string(data)) {
+			t.Errorf("temporary file does not contain a prefix of the source response: %d bytes, %v", len(data), err)
+		}
+		close(release)
+		res := <-done
+		if res.Code != 200 || res.Body.String() != chunk+chunk {
+			t.Errorf("response %d, body size %d", res.Code, res.Body.Len())
+		}
+		data, err := os.ReadFile(filepath.Join(upload, "file.png"))
+		if err != nil || string(data) != chunk+chunk {
+			t.Errorf("published bytes %d, error %v", len(data), err)
+		}
+		assertEntryCount(t, upload, 1)
+	})
+}
+
+func TestDisconnectedClientLeavesDownloadAvailableToOtherRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		srv, upload := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			io.WriteString(w, imageBytes[:20])
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				t.Error("source request canceled before the download finished")
+			case <-release:
+				io.WriteString(w, imageBytes[20:])
+			}
+		}, "")
+		ctx, disconnect := context.WithCancel(t.Context())
+		first := make(chan struct{})
+		go func() {
+			srv.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, "GET", "http://shop.local/upload/file.png", nil))
+			close(first)
+		}()
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Error("expected the first download to be in progress")
+		}
+		disconnect()
+		second := make(chan *httptest.ResponseRecorder, 1)
+		go func() { second <- getResource(srv.Handler, "file.png") }()
+		synctest.Wait()
+		close(release)
+		res := <-second
+		<-first
+		if res.Code != 200 || res.Body.String() != imageBytes {
+			t.Errorf("second response %d, body size %d", res.Code, res.Body.Len())
+		}
+		if res := getResource(srv.Handler, "file.png"); res.Code != 200 || res.Body.String() != imageBytes {
+			t.Errorf("response after publication: %d, body size %d", res.Code, res.Body.Len())
+		}
+		if calls.Load() != 1 {
+			t.Errorf("source calls = %d, want 1", calls.Load())
+		}
+		assertEntryCount(t, upload, 1)
+	})
 }

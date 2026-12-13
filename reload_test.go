@@ -82,8 +82,8 @@ func TestServeReloadsSitesAndRecoversAfterInvalidConfig(t *testing.T) {
 		}
 		return snapshot
 	}
-	get := func(name string) int {
-		req, _ := http.NewRequest("GET", "http://"+address+"/upload/"+name, nil)
+	status := func(method, name string) int {
+		req, _ := http.NewRequest(method, "http://"+address+"/upload/"+name, nil)
 		req.Host = "shop.local"
 		res, err := client.Do(req)
 		if err != nil {
@@ -93,14 +93,15 @@ func TestServeReloadsSitesAndRecoversAfterInvalidConfig(t *testing.T) {
 		res.Body.Close()
 		return res.StatusCode
 	}
+	method, name := "GET", "x.png"
 	expect := func(code int, message string) {
 		t.Helper()
 		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-			if get("x.png") == code && strings.Contains(log.String(), message) {
+			if status(method, name) == code && strings.Contains(log.String(), message) {
 				return
 			}
 		}
-		t.Fatalf("want %d and %q, got %d and %q", code, message, get("x.png"), log.String())
+		t.Fatalf("want %d and %q, got %d and %q", code, message, status(method, name), log.String())
 	}
 	expect(404, "")
 	if err := os.Mkdir(sites, 0755); err != nil {
@@ -109,7 +110,7 @@ func TestServeReloadsSitesAndRecoversAfterInvalidConfig(t *testing.T) {
 	write(t, extra, site)
 	expect(200, "")
 	slow := make(chan int, 1)
-	go func() { slow <- get("slow.png") }()
+	go func() { slow <- status("GET", "slow.png") }()
 	select {
 	case <-started:
 	case <-time.After(time.Second):
@@ -143,6 +144,10 @@ func TestServeReloadsSitesAndRecoversAfterInvalidConfig(t *testing.T) {
 		t.Fatal("logged secret")
 	}
 	write(t, file, main+"max_bytes: 1\n")
+	// HEAD can observe the new limit without populating the local copy.
+	method, name = "HEAD", "limited.png"
+	expect(413, "")
+	method = "GET"
 	expect(413, "")
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
