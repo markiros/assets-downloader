@@ -12,7 +12,7 @@ import (
 
 var version = "dev"
 
-const usage = "Usage: assets-downloader <init|validate|sites|version> [--config FILE]"
+const usage = "Usage: assets-downloader <init|validate|sites|serve|version> [--config FILE]"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -38,7 +38,7 @@ func execute(args []string, out io.Writer) error {
 		}
 		fmt.Fprintln(out, "assets-downloader", version)
 		return nil
-	case "init", "validate", "sites":
+	case "init", "validate", "sites", "serve":
 	default:
 		return errors.New(usage)
 	}
@@ -65,6 +65,9 @@ func execute(args []string, out io.Writer) error {
 	cfg, err := loadConfig(*file)
 	if err != nil {
 		return err
+	}
+	if args[0] == "serve" {
+		return newServer(cfg, nil).ListenAndServe()
 	}
 	if args[0] == "validate" {
 		fmt.Fprintf(out, "Configuration valid. Sites: %d\n", len(cfg.Sites))

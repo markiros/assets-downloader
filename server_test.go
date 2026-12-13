@@ -1,0 +1,145 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+const imagePath = "/upload/resize_cache/a/100_100/photo.png"
+const imageBytes = "\x89PNG\r\n\x1a\n\x00\xff"
+
+func requestImage(t *testing.T, method string, source http.HandlerFunc) (*httptest.ResponseRecorder, string) {
+	t.Helper()
+	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+		if addr != "origin.local:80" {
+			return nil, fmt.Errorf("unexpected source %s", addr)
+		}
+		client, server := net.Pipe()
+		origin := &http.Server{Handler: source}
+		go origin.Serve(&singleListener{conn: server})
+		return client, nil
+	}}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "config.yaml")
+	upload := filepath.Join(dir, "upload")
+	write(t, file, fmt.Sprintf("sites:\n  shop.local:\n    source: %s\n    upload: %s\n", "http://origin.local", upload))
+	cfg, err := loadConfig(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(method, "http://shop.local"+imagePath+"?w=100", nil)
+	res := httptest.NewRecorder()
+	srv := newServer(cfg, transport)
+	if srv.Addr != "127.0.0.1:8090" {
+		t.Fatal(srv.Addr)
+	}
+	srv.Handler.ServeHTTP(res, req)
+	return res, upload
+}
+
+func TestFirstGetReturnsAndStoresImage(t *testing.T) {
+	res, upload := requestImage(t, "GET", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.RequestURI != imagePath {
+			t.Errorf("unexpected source request %s %s", r.Method, r.RequestURI)
+		}
+		w.Header().Set("Content-Type", "image/png")
+		fmt.Fprint(w, imageBytes)
+	})
+	if res.Code != 200 || res.Body.String() != imageBytes || res.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("response: %v", res)
+	}
+	data, err := os.ReadFile(filepath.Join(upload, "resize_cache/a/100_100/photo.png"))
+	if err != nil || string(data) != imageBytes {
+		t.Fatalf("copy: %q, %v", data, err)
+	}
+}
+
+func TestHeadReturnsHeadersWithoutCopy(t *testing.T) {
+	res, upload := requestImage(t, "HEAD", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "HEAD" || r.RequestURI != imagePath {
+			t.Errorf("unexpected source request %s %s", r.Method, r.RequestURI)
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Content-Length", "128")
+		w.Header().Set("ETag", `"v1"`)
+	})
+	if res.Code != 200 || res.Body.Len() != 0 || res.Header().Get("Content-Length") != "128" || res.Header().Get("ETag") != `"v1"` || res.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("response: %v", res)
+	}
+	assertNoUpload(t, upload)
+}
+
+func TestPostRejectedBeforeDownload(t *testing.T) {
+	res, _ := requestImage(t, "POST", func(http.ResponseWriter, *http.Request) { t.Error("unexpected source request") })
+	if res.Code != 405 || res.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("response: %v", res)
+	}
+}
+
+func TestMissingOrInterruptedImageLeavesNoCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		source http.HandlerFunc
+	}{
+		{"missing", 404, http.NotFound},
+		{"interrupted", 502, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "128")
+			fmt.Fprint(w, "partial")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, upload := requestImage(t, "GET", tc.source)
+			if res.Code != tc.status {
+				t.Fatalf("status %d", res.Code)
+			}
+			assertNoUpload(t, upload)
+		})
+	}
+}
+
+type singleListener struct{ conn net.Conn }
+
+func (l *singleListener) Accept() (net.Conn, error) {
+	if l.conn == nil {
+		return nil, net.ErrClosed
+	}
+	c := l.conn
+	l.conn = nil
+	return c, nil
+}
+func (*singleListener) Close() error   { return nil }
+func (*singleListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func TestRejectGeneralOptions(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	srv := newServer(Config{}, nil)
+	go srv.Serve(&singleListener{conn: server})
+	if _, err := io.WriteString(client, "OPTIONS * HTTP/1.1\r\nHost: shop.local\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 405 {
+		t.Fatal(resp.Status)
+	}
+}
+
+func assertNoUpload(t *testing.T, upload string) {
+	t.Helper()
+	if _, err := os.Stat(upload); !os.IsNotExist(err) {
+		t.Fatalf("unexpected upload directory, stat error %v", err)
+	}
+}
