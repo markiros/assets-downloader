@@ -35,6 +35,7 @@ func requestImage(t *testing.T, method string, source http.HandlerFunc) (*httpte
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer cfg.close()
 	req := httptest.NewRequest(method, "http://shop.local"+imagePath+"?w=100", nil)
 	res := httptest.NewRecorder()
 	srv := newServer(cfg, transport)

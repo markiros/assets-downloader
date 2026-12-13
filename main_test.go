@@ -57,6 +57,7 @@ func TestCLI(t *testing.T) {
 		t.Fatal(got)
 	}
 	cfg, err := loadConfig(file)
+	defer cfg.close()
 	if err != nil || cfg.Timeout != 30*time.Second || cfg.Sites["a.local"].Paths["/upload/"] != "/tmp/a" {
 		t.Fatalf("defaults: %v", err)
 	}

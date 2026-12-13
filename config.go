@@ -29,6 +29,7 @@ type Config struct {
 	LogFormat      string        `yaml:"log_format"`
 }
 type Site struct {
+	roots                map[string]storageRoot
 	Source               string
 	Aliases              []string
 	Upload               string
@@ -114,6 +115,18 @@ func loadConfig(file string) (Config, error) {
 			return Config{}, fmt.Errorf("site %s: %w", name, err)
 		}
 		cfg.Sites[name] = site
+	}
+	for host, site := range cfg.Sites {
+		site.roots = make(map[string]storageRoot)
+		cfg.Sites[host] = site
+		for prefix, dir := range site.Paths {
+			root, err := openStorage(dir)
+			if err != nil {
+				cfg.close()
+				return Config{}, fmt.Errorf("site %s: %w", host, err)
+			}
+			site.roots[prefix] = root
+		}
 	}
 	return cfg, nil
 }

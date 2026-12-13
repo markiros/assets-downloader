@@ -66,6 +66,7 @@ func execute(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	defer cfg.close()
 	if args[0] == "serve" {
 		return newServer(cfg, nil).ListenAndServe()
 	}

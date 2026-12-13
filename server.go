@@ -1,13 +1,12 @@
 package main
 
 import (
-	"crypto/rand"
 	"errors"
 	"io"
 	"io/fs"
 	"net"
 	"net/http"
-	"os"
+
 	"path"
 	"slices"
 	"strconv"
@@ -73,7 +72,7 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 				return
 			}
 		}
-		if err := saveCopy(dir, name, data); err != nil {
+		if err := dir.saveCopy(name, data); err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -89,14 +88,14 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 	}
 }
 
-func (site Site) destination(p string) (string, string, bool) {
+func (site Site) destination(p string) (storageRoot, string, bool) {
 	ext := strings.ToLower(strings.TrimPrefix(path.Ext(p), "."))
 	if !fs.ValidPath(strings.TrimPrefix(p, "/")) || strings.ContainsAny(p, "\\\x00") || !slices.Contains(site.Extensions, ext) {
-		return "", "", false
+		return storageRoot{}, "", false
 	}
 	for _, prefix := range site.Exclude {
 		if strings.HasPrefix(p, prefix) {
-			return "", "", false
+			return storageRoot{}, "", false
 		}
 	}
 	var section string
@@ -105,36 +104,7 @@ func (site Site) destination(p string) (string, string, bool) {
 			section = prefix
 		}
 	}
-	return site.Paths[section], strings.TrimPrefix(p, section), section != ""
-}
-
-func saveCopy(dir, name string, data []byte) error {
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
-		return err
-	}
-	tmp := path.Join(path.Dir(name), ".download-"+rand.Text())
-	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-	if err != nil {
-		return err
-	}
-	defer root.Remove(tmp)
-	_, err = f.Write(data)
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	err = root.Link(tmp, name)
-	if errors.Is(err, os.ErrExist) {
-		return nil
-	}
-	return err
+	return site.roots[section], strings.TrimPrefix(p, section), section != ""
 }
 
 func copyHeaders(w http.ResponseWriter, resp *http.Response) {
