@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -16,7 +17,7 @@ import (
 
 var version = "dev"
 
-const usage = "Usage: assets-downloader <init|validate|sites|serve|version> [--config FILE] or assets-downloader nginx DOMAIN [--config FILE]"
+const usage = "Usage: assets-downloader <init|validate|sites|serve|version> [--config FILE] or assets-downloader nginx DOMAIN [--config FILE] or assets-downloader service <install|start|stop|restart|status|uninstall> [--config FILE]"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -42,7 +43,7 @@ func execute(args []string, out, errOut io.Writer) error {
 		}
 		fmt.Fprintln(out, "assets-downloader", version)
 		return nil
-	case "init", "validate", "sites", "serve", "nginx":
+	case "init", "validate", "sites", "serve", "nginx", "service":
 	default:
 		return errors.New(usage)
 	}
@@ -51,7 +52,7 @@ func execute(args []string, out, errOut io.Writer) error {
 	file := flags.String("config", "", "YAML configuration file")
 	params := args[1:]
 	wantArgs := 0
-	if args[0] == "nginx" {
+	if args[0] == "nginx" || args[0] == "service" {
 		wantArgs = 1
 		if len(params) > 0 && !strings.HasPrefix(params[0], "-") {
 			params = append(slices.Clone(params[1:]), params[0])
@@ -66,6 +67,9 @@ func execute(args []string, out, errOut io.Writer) error {
 			return err
 		}
 		*file = filepath.Join(home, ".config", "assets-downloader", "config.yaml")
+	}
+	if args[0] == "service" {
+		return manageService(runtime.GOOS, flags.Arg(0), *file, out)
 	}
 	if args[0] == "init" {
 		if err := initialize(*file); err != nil {
