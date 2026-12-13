@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestDownloadFailureHandling(t *testing.T) {
+func TestDownloadFailuresReturnExpectedStatusAndRetryCount(t *testing.T) {
 	for _, tc := range []struct {
 		name, settings string
 		status         int

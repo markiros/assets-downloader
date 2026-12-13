@@ -105,7 +105,7 @@ func TestConcurrentGetAndHeadShareFirst404WithoutExtendingTTL(t *testing.T) {
 				var calls atomic.Int32
 				srv, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 					n := calls.Add(1)
-					if n > 2 {
+					if n > int32(limit) {
 						w.Header().Set("Content-Type", "image/png")
 						fmt.Fprint(w, imageBytes)
 						return
@@ -128,11 +128,14 @@ func TestConcurrentGetAndHeadShareFirst404WithoutExtendingTTL(t *testing.T) {
 				if n := calls.Load(); int(n) != limit {
 					t.Fatalf("origin calls = %d, want %d", n, limit)
 				}
-				if limit == 2 {
-					time.Sleep(4 * time.Second)
-					if code := request("GET"); code != 200 {
-						t.Errorf("GET at first expiry = %d, want 200", code)
-					}
+				// The first 404 arrives at 1s, the last at limit seconds.
+				time.Sleep(time.Duration(6-limit)*time.Second - time.Nanosecond)
+				if code := request("GET"); code != 404 || calls.Load() != int32(limit) {
+					t.Fatalf("before expiry: status %d, calls %d, want 404 and %d", code, calls.Load(), limit)
+				}
+				time.Sleep(time.Nanosecond)
+				if code := request("GET"); code != 200 || calls.Load() != int32(limit+1) {
+					t.Errorf("at expiry: status %d, calls %d, want 200 and %d", code, calls.Load(), limit+1)
 				}
 			})
 		})

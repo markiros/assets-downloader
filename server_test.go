@@ -183,7 +183,7 @@ func TestInvalidImageLeavesNoCopy(t *testing.T) {
 	}
 }
 
-func TestDownloadSizeBoundary(t *testing.T) {
+func TestDownloadAcceptsExactLimitAndRejectsOneExtraByte(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, extra := range []string{"", "x"} {
 			t.Run(fmt.Sprintf("stream=%t/extra=%d", stream, len(extra)), func(t *testing.T) {

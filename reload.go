@@ -53,7 +53,12 @@ func (h *liveHandler) replace(next *activeConfig) {
 
 func (h *liveHandler) install(cfg Config, m *monitor) *slog.Logger {
 	logger := m.logger(cfg)
-	cfg.sharedWarnings(func(msg string) { logger.Warn(msg) })
+	cfg.sharedWarnings(func(msg string) {
+		// Directory conflicts must remain visible even at log_level: error.
+		warningConfig := cfg
+		warningConfig.LogLevel = "warn"
+		m.logger(warningConfig).Warn(msg)
+	})
 	tr := sourceTransport(cfg)
 	h.replace(&activeConfig{
 		handler: downloadHandler(cfg, tr, m),

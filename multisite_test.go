@@ -126,3 +126,40 @@ func TestSharedLinksWarnAndKeepFirstPublishedCopy(t *testing.T) {
 		t.Fatalf("first copy lost: %v", err)
 	}
 }
+
+func TestInstallAlwaysWarnsOnlyForSharedDirectoriesWithDifferentSources(t *testing.T) {
+	dir, link := t.TempDir(), t.TempDir()+"/link"
+	linkDirectory(t, dir, link)
+	var live liveHandler
+	defer live.replace(nil)
+	var logs strings.Builder
+	m := newMonitor(&logs)
+	for _, tc := range []struct {
+		dir, source string
+		wantWarning bool
+	}{
+		{dir, "http://origin.local/private-token", true},
+		{link, "http://origin.local/private-token", true},
+		{link, "http://origin.local/a", false},
+		{t.TempDir(), "http://origin.local/private-token", false},
+	} {
+		file := siteConfig(t, dir, tc.dir)
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, file, "log_level: error\n"+strings.ReplaceAll(string(data), "http://origin.local/b", tc.source))
+		cfg, err := loadConfig(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logs.Reset()
+		logger := live.install(cfg, m)
+		logger.Warn("ordinary warning")
+		got := logs.String()
+		if strings.Contains(got, "ordinary warning") || strings.Contains(got, "private-token") ||
+			strings.Contains(got, "different sources") != tc.wantWarning {
+			t.Errorf("directory %s, want warning %t, logs %q", tc.dir, tc.wantWarning, got)
+		}
+	}
+}
