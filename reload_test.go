@@ -134,6 +134,9 @@ func TestServeReloadsSitesAndRecoversAfterInvalidConfig(t *testing.T) {
 	}
 	write(t, extra, site)
 	expect(200, "")
+	write(t, extra, strings.Replace(site, origin.URL, origin.URL+"#", 1))
+	expect(200, "fragment")
+	write(t, extra, site)
 	write(t, file, "invalid: SECRET\n")
 	expect(200, "invalid YAML")
 	if strings.Contains(log.String(), "SECRET") {

@@ -177,7 +177,7 @@ func validPrefix(p string) bool {
 
 func (s *Site) validate() error {
 	u, err := url.Parse(s.Source)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || strings.Contains(s.Source, "#") || u.ForceQuery {
 		return errors.New("expected HTTP(S) source without credentials, query or fragment")
 	}
 	if s.Upload != "" {

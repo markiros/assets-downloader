@@ -86,3 +86,26 @@ func TestCustomConfig(t *testing.T) {
 	invoke(t, false, "unknown")
 	invoke(t, false, "sites", "--config")
 }
+
+func TestVersionIgnoresMissingAndMalformedConfig(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	want := invoke(t, true, "version")
+	for _, state := range []string{"missing", "malformed"} {
+		if state == "malformed" {
+			write(t, file, "sites: [")
+		}
+		if got := invoke(t, true, "version", "--config", file); got != want {
+			t.Fatalf("%s: got %q, want %q", state, got, want)
+		}
+	}
+}
+
+func TestValidateRejectsSourceFragment(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	for _, suffix := range []string{"#section", "#"} {
+		write(t, file, strings.Replace(sample, "example.org", "example.org/base"+suffix, 1))
+		if msg := invoke(t, false, "validate", "--config", file); !strings.Contains(msg, "fragment") {
+			t.Fatal(msg)
+		}
+	}
+}

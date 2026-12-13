@@ -93,3 +93,26 @@ func TestFiveRedirectsSucceedAndSixthIsRejectedWithoutRetry(t *testing.T) {
 		}
 	}
 }
+
+func TestSourcePreservesBasePathAndResourceName(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/мой каталог/upload/летний день.png" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		serveImage(w, r)
+	}))
+	defer origin.Close()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "config.yaml")
+	write(t, file, fmt.Sprintf("sites:\n  shop.local:\n    source: %s/мой каталог/\n    upload: %s\n", origin.URL, dir))
+	invoke(t, true, "validate", "--config", file)
+	cfg, err := loadConfig(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cfg.close()
+	res := serveTestRequest(newServer(cfg, nil).Handler, "GET", "/upload/летний%20день.png")
+	if res.Code != http.StatusOK {
+		t.Fatal(res.Code)
+	}
+}

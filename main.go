@@ -37,13 +37,7 @@ func execute(args []string, out, errOut io.Writer) error {
 	case "--help", "-h", "help":
 		fmt.Fprintln(out, usage)
 		return nil
-	case "version":
-		if len(args) != 1 {
-			return errors.New(usage)
-		}
-		fmt.Fprintln(out, "assets-downloader", version)
-		return nil
-	case "init", "validate", "sites", "serve", "nginx", "service":
+	case "version", "init", "validate", "sites", "serve", "nginx", "service":
 	default:
 		return errors.New(usage)
 	}
@@ -60,6 +54,10 @@ func execute(args []string, out, errOut io.Writer) error {
 	}
 	if err := flags.Parse(params); err != nil || flags.NArg() != wantArgs {
 		return errors.New(usage)
+	}
+	if args[0] == "version" {
+		fmt.Fprintln(out, "assets-downloader", version)
+		return nil
 	}
 	if *file == "" {
 		home, err := os.UserHomeDir()
