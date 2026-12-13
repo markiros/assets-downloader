@@ -21,6 +21,7 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 		transport = tr
 	}
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	pool := newDownloads(cfg)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -42,7 +43,16 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 		}
 		req.Header.Set("Accept-Encoding", "identity")
 		ext := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
-		result := download(client, req, ext, cfg)
+		key := requestKey{resourceKey{strings.ToLower(host), r.URL.Path}, r.Method}
+		result := pool.run(r.Context(), key, func(ctx context.Context) downloadResult {
+			result := download(client, req.WithContext(ctx), ext, cfg)
+			if result.status == http.StatusOK && r.Method == http.MethodGet {
+				if err := dir.saveCopy(name, result.data); err != nil {
+					return downloadResult{status: http.StatusInternalServerError}
+				}
+			}
+			return result
+		})
 		if result.status != http.StatusOK {
 			w.WriteHeader(result.status)
 			return
@@ -53,10 +63,6 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 			return
 		}
 		data := result.data
-		if err := dir.saveCopy(name, data); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
 		copyHeaders(w, result.header)
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.Write(data)
@@ -103,9 +109,7 @@ type downloadResult struct {
 }
 
 func download(client *http.Client, req *http.Request, ext string, cfg Config) downloadResult {
-	ctx, cancel := context.WithTimeout(req.Context(), cfg.Timeout)
-	defer cancel()
-	req = req.WithContext(ctx)
+	ctx := req.Context()
 	for attempt := 0; ; attempt++ {
 		result, err := fetchImage(client, req, ext, cfg.MaxBytes)
 		if err == nil {

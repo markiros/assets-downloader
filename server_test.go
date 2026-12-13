@@ -34,15 +34,7 @@ func requestImage(t *testing.T, method string, source http.HandlerFunc) (*httpte
 }
 func requestLimitedImage(t *testing.T, method string, source http.HandlerFunc, limit int64) (*httptest.ResponseRecorder, string) {
 	t.Helper()
-	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
-		if addr != "origin.local:80" {
-			return nil, fmt.Errorf("unexpected source %s", addr)
-		}
-		client, server := net.Pipe()
-		origin := &http.Server{Handler: source}
-		go origin.Serve(&singleListener{conn: server})
-		return client, nil
-	}}
+	transport := localTransport(source)
 	dir := t.TempDir()
 	file := filepath.Join(dir, "config.yaml")
 	upload := filepath.Join(dir, "upload")
@@ -216,4 +208,16 @@ func TestSVGRequiresSingleSVGRoot(t *testing.T) {
 			t.Errorf("accepted %q", body)
 		}
 	}
+}
+
+func localTransport(source http.HandlerFunc) *http.Transport {
+	return &http.Transport{DisableKeepAlives: true, DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+		if addr != "origin.local:80" {
+			return nil, fmt.Errorf("unexpected source %s", addr)
+		}
+		client, server := net.Pipe()
+		origin := &http.Server{Handler: source}
+		go origin.Serve(&singleListener{conn: server})
+		return client, nil
+	}}
 }
