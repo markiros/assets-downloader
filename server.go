@@ -10,7 +10,6 @@ import (
 	"os"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -48,10 +47,8 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 			return downloadResult{status: http.StatusNotFound}, nil
 		}
 		ext := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
-		if r.Method == http.MethodGet {
-			if result, copy := openCopyResponse(dir, name, ext); copy != nil {
-				return result, copy
-			}
+		if result, copy := openCopyResponse(dir, name, ext); copy != nil {
+			return result, copy
 		}
 		target := strings.TrimRight(site.Source, "/") + r.URL.EscapedPath()
 		req, err := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
@@ -62,18 +59,18 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 		site.authorize(req)
 		key := requestKey{resourceKey{host, r.URL.Path}, r.Method}
 		result := pool.run(r.Context(), key, site.Timeout, func(ctx context.Context) (loaded downloadResult) {
+			if copy, _, err := dir.openCopy(name); err == nil {
+				copy.Close()
+				return downloadResult{status: http.StatusOK}
+			}
 			if r.Method == http.MethodGet {
-				copy, _, err := dir.openCopy(name)
-				if err == nil {
-					copy.Close()
-					return downloadResult{status: http.StatusOK}
-				}
 				m.startDownload()
 				defer func() { m.finishDownload(loaded) }()
 			}
 			return download(clients[host], req.WithContext(ctx), ext, dir, name, site.MaxBytes, cfg.Retries)
 		})
-		if r.Method == http.MethodGet && result.status == http.StatusOK {
+		// Only a HEAD served by the source already has response headers.
+		if result.status == http.StatusOK && result.header == nil {
 			return openCopyResponse(dir, name, ext)
 		}
 		return result, nil
@@ -96,12 +93,13 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 		log := logger.With("site", host, "path", r.URL.Path, "method", r.Method)
 		log.Debug("request started")
 		result, copy := load(r, host, site)
-		if copy != nil && strings.HasPrefix(result.header.Get("Content-Type"), "video/") {
+		if copy != nil {
 			defer copy.Close()
 			w.Header().Set("Content-Type", result.header.Get("Content-Type"))
-			response := &videoResponse{ResponseWriter: w}
-			http.ServeContent(response, r, "", result.modified, copy)
+			response := &resourceResponse{ResponseWriter: w}
+			http.ServeContent(response, normalizeRange(r), "", result.modified, copy)
 			result.status = response.status
+			result.size = response.written
 			m.record(r.Context(), log, start, result)
 			return
 		}
@@ -115,19 +113,37 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 		}
 		copyHeaders(w, result.header)
 		w.WriteHeader(http.StatusOK)
-		if copy != nil {
-			defer copy.Close()
-			io.CopyN(w, copy, result.size)
-		}
 	})
 }
 
-type videoResponse struct {
+func normalizeRange(r *http.Request) *http.Request {
+	value := r.Header.Get("Range")
+	if value == "" || r.Method == http.MethodGet && strings.HasPrefix(value, "bytes=") {
+		return r
+	}
+	r = r.Clone(r.Context())
+	unit, ranges, ok := strings.Cut(value, "=")
+	if r.Method == http.MethodGet && ok && strings.EqualFold(unit, "bytes") {
+		r.Header.Set("Range", "bytes="+ranges)
+	} else {
+		r.Header.Del("Range")
+	}
+	return r
+}
+
+type resourceResponse struct {
+	written int64
 	http.ResponseWriter
 	status int
 }
 
-func (w *videoResponse) WriteHeader(status int) {
+func (w *resourceResponse) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.written += int64(n)
+	return n, err
+}
+
+func (w *resourceResponse) WriteHeader(status int) {
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
 }
@@ -139,12 +155,9 @@ func openCopyResponse(dir storageRoot, name, ext string) (downloadResult, *os.Fi
 	}
 	return downloadResult{
 		status:   http.StatusOK,
-		size:     info.Size(),
 		modified: info.ModTime(),
 		header: http.Header{
-			"Content-Type":   {resourceTypes[ext]},
-			"Content-Length": {strconv.FormatInt(info.Size(), 10)},
-			"Last-Modified":  {info.ModTime().UTC().Format(http.TimeFormat)},
+			"Content-Type": {resourceTypes[ext]},
 		},
 	}, copy
 }

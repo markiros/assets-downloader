@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,9 +22,9 @@ func TestFirstVideoRangeReturnsPartialResponseAndPublishesFullCopy(t *testing.T)
 		w.Header().Set("Content-Type", "video/mp4")
 		io.WriteString(w, data)
 	}, "", "    extensions: [mp4]\n")
-	res := requestVideoRange(srv.Handler, "sample.mp4", "bytes=4-7")
-	checkVideoRange(t, res, "ftyp", 4, 7, len(data))
-	checkVideoCopy(t, upload, "sample.mp4", data)
+	res := requestRange(srv.Handler, "sample.mp4", "bytes=4-7")
+	checkRange(t, res, "ftyp", 4, 7, len(data))
+	checkCopy(t, upload, "sample.mp4", data)
 
 	res = serveTestRequest(srv.Handler, http.MethodGet, "/upload/sample.mp4")
 	if res.Code != http.StatusOK || res.Body.String() != data || res.Header().Get("Content-Type") != "video/mp4" {
@@ -46,14 +45,14 @@ func TestConcurrentVideoRangesShareFullDownload(t *testing.T) {
 		}, "concurrency: 2\n", "    extensions: [webm]\n")
 		first := make(chan *httptest.ResponseRecorder, 1)
 		last := make(chan *httptest.ResponseRecorder, 1)
-		go func() { first <- requestVideoRange(srv.Handler, "sample.webm?a", "bytes=0-9") }()
-		go func() { last <- requestVideoRange(srv.Handler, "sample.webm?b", "bytes=-5") }()
+		go func() { first <- requestRange(srv.Handler, "sample.webm?a", "bytes=0-9") }()
+		go func() { last <- requestRange(srv.Handler, "sample.webm?b", "bytes=-5") }()
 		synctest.Wait()
 		close(release)
 		size := len(data)
-		checkVideoRange(t, <-first, data[:10], 0, 9, size)
-		checkVideoRange(t, <-last, data[size-5:], size-5, size-1, size)
-		checkVideoCopy(t, upload, "sample.webm", data)
+		checkRange(t, <-first, data[:10], 0, 9, size)
+		checkRange(t, <-last, data[size-5:], size-5, size-1, size)
+		checkCopy(t, upload, "sample.webm", data)
 		if calls.Load() != 1 {
 			t.Fatalf("source requests = %d", calls.Load())
 		}
@@ -82,7 +81,7 @@ func TestOneByteVideoRangeRequiresValidFullFile(t *testing.T) {
 				w.(http.Flusher).Flush()
 				io.WriteString(w, tc.body)
 			}, tc.options, fmt.Sprintf("    extensions: [%s]\n", tc.ext))
-			res := requestVideoRange(srv.Handler, "sample."+tc.ext, "bytes=0-0")
+			res := requestRange(srv.Handler, "sample."+tc.ext, "bytes=0-0")
 			if res.Code != tc.status {
 				t.Fatalf("got %d, want %d", res.Code, tc.status)
 			}
@@ -102,7 +101,7 @@ func TestVideoRequiresExplicitExtensionsInCLIAndServer(t *testing.T) {
 		t.Error("unexpected source request")
 	}, "")
 	for _, ext := range []string{"mp4", "webm", "mov"} {
-		if res := requestVideoRange(srv.Handler, "sample."+ext, "bytes=0-0"); res.Code != 404 {
+		if res := requestRange(srv.Handler, "sample."+ext, "bytes=0-0"); res.Code != 404 {
 			t.Errorf("%s: got %d, want 404", ext, res.Code)
 		}
 	}
@@ -130,25 +129,8 @@ func checkVideoDownload(t *testing.T, ext, mediaType string) {
 			if res.Code != http.StatusOK || res.Body.String() != data || res.Header().Get("Content-Type") != mediaType {
 				t.Fatalf("GET: status=%d headers=%v length=%d", res.Code, res.Header(), res.Body.Len())
 			}
-			checkVideoCopy(t, upload, name, data)
+			checkCopy(t, upload, name, data)
 		})
-	}
-}
-
-func requestVideoRange(handler http.Handler, name, byteRange string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodGet, "http://shop.local/upload/"+name, nil)
-	req.Header.Set("Range", byteRange)
-	res := httptest.NewRecorder()
-	handler.ServeHTTP(res, req)
-	return res
-}
-
-func checkVideoRange(t *testing.T, res *httptest.ResponseRecorder, want string, first, last, total int) {
-	t.Helper()
-	if res.Code != http.StatusPartialContent || res.Body.String() != want ||
-		res.Header().Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", first, last, total) ||
-		res.Header().Get("Content-Length") != strconv.Itoa(len(want)) {
-		t.Fatalf("Range: status=%d headers=%v length=%d body=%q", res.Code, res.Header(), res.Body.Len(), res.Body.String())
 	}
 }
 
@@ -159,12 +141,4 @@ func videoFixture(t *testing.T, name string) string {
 		t.Fatal(err)
 	}
 	return string(data)
-}
-
-func checkVideoCopy(t *testing.T, upload, name, want string) {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join(upload, name))
-	if err != nil || string(data) != want {
-		t.Fatalf("local copy: %d bytes, %v", len(data), err)
-	}
 }

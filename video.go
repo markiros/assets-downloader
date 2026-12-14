@@ -15,12 +15,12 @@ func matchesMovie(ext string, r io.ReaderAt, size int64) bool {
 		}
 		switch kind {
 		case "ftyp":
-			if fileType || movie || media || !matchesMovieBrand(ext, r, data, end) {
+			if fileType || movie || media || !matchesMovieBrand(ext, io.NewSectionReader(r, data, end-data)) {
 				return false
 			}
 			fileType = true
 		case "moov":
-			if movie || !hasMovieTracks(r, data, end) {
+			if movie || !hasMovieTracks(io.NewSectionReader(r, data, end-data)) {
 				return false
 			}
 			movie = true
@@ -63,19 +63,19 @@ func movieAtom(r io.ReaderAt, offset, limit int64) (kind string, data, end int64
 	return kind, offset + headerSize, offset + int64(size), true
 }
 
-func matchesMovieBrand(ext string, r io.ReaderAt, data, end int64) bool {
-	if end-data < 8 || (end-data)%4 != 0 {
+func matchesMovieBrand(ext string, r *io.SectionReader) bool {
+	if r.Size() < 8 || r.Size()%4 != 0 {
 		return false
 	}
 	var brand [4]byte
-	if _, err := r.ReadAt(brand[:], data); err != nil {
+	if _, err := r.ReadAt(brand[:], 0); err != nil {
 		return false
 	}
 	if ext == "mov" {
 		if string(brand[:]) == "qt  " {
 			return true
 		}
-		for offset := data + 8; offset < end; offset += 4 {
+		for offset := int64(8); offset < r.Size(); offset += 4 {
 			if _, err := r.ReadAt(brand[:], offset); err != nil {
 				return false
 			}
@@ -93,10 +93,10 @@ func matchesMovieBrand(ext string, r io.ReaderAt, data, end int64) bool {
 	}
 }
 
-func hasMovieTracks(r io.ReaderAt, data, end int64) bool {
+func hasMovieTracks(r *io.SectionReader) bool {
 	var header, track bool
-	for offset := data; offset < end; {
-		kind, payload, next, ok := movieAtom(r, offset, end)
+	for offset := int64(0); offset < r.Size(); {
+		kind, payload, next, ok := movieAtom(r, offset, r.Size())
 		if !ok {
 			return false
 		}
@@ -123,7 +123,7 @@ const (
 
 func matchesWebM(r io.ReaderAt, size int64) bool {
 	id, data, end, unknown, ok := ebmlElement(r, 0, size)
-	if !ok || id != ebmlHeader || unknown || !hasWebMDocType(r, data, end) {
+	if !ok || id != ebmlHeader || unknown || !hasWebMDocType(io.NewSectionReader(r, data, end-data)) {
 		return false
 	}
 	for offset := end; offset < size; {
@@ -132,7 +132,7 @@ func matchesWebM(r io.ReaderAt, size int64) bool {
 			return false
 		}
 		if id == ebmlSegment {
-			return end == size && hasWebMMedia(r, data, end)
+			return end == size && hasWebMMedia(io.NewSectionReader(r, data, end-data))
 		}
 		if id != ebmlVoid || unknown {
 			return false
@@ -142,10 +142,10 @@ func matchesWebM(r io.ReaderAt, size int64) bool {
 	return false
 }
 
-func hasWebMDocType(r io.ReaderAt, data, end int64) bool {
+func hasWebMDocType(r *io.SectionReader) bool {
 	var docType bool
-	for offset := data; offset < end; {
-		id, payload, next, unknown, ok := ebmlElement(r, offset, end)
+	for offset := int64(0); offset < r.Size(); {
+		id, payload, next, unknown, ok := ebmlElement(r, offset, r.Size())
 		if !ok || unknown {
 			return false
 		}
@@ -164,10 +164,10 @@ func hasWebMDocType(r io.ReaderAt, data, end int64) bool {
 	return docType
 }
 
-func hasWebMMedia(r io.ReaderAt, data, end int64) bool {
+func hasWebMMedia(r *io.SectionReader) bool {
 	var info, tracks, cluster bool
-	for offset := data; offset < end; {
-		id, payload, next, unknown, ok := ebmlElement(r, offset, end)
+	for offset := int64(0); offset < r.Size(); {
+		id, payload, next, unknown, ok := ebmlElement(r, offset, r.Size())
 		if !ok || unknown && id != ebmlCluster {
 			return false
 		}
