@@ -42,30 +42,32 @@ func localListener(t *testing.T, addr string) net.Listener {
 	return l
 }
 
-func startNginx(t *testing.T, bin, dir, include string) string {
+func startNginxHosts(t *testing.T, bin, dir string, hosts map[string]string) string {
 	t.Helper()
 	port := localListener(t, "127.0.0.1:0")
 	addr := port.Addr().String()
 	port.Close()
-	write(t, filepath.Join(dir, "assets.conf"), include)
+	var servers strings.Builder
+	for name, include := range hosts {
+		write(t, filepath.Join(dir, name+".conf"), include)
+		fmt.Fprintf(&servers, "server { listen %s; server_name %s; include %s.conf; }\n", addr, name, name)
+	}
 	write(t, filepath.Join(dir, "nginx.conf"), fmt.Sprintf(`daemon off;
 master_process off;
 pid nginx.pid;
 error_log stderr;
 events {}
 http {
- access_log off;
+ log_format outcome '$status $uri';
+ access_log access.log outcome;
  client_body_temp_path body;
  proxy_temp_path proxy;
  fastcgi_temp_path fastcgi;
  scgi_temp_path scgi;
  uwsgi_temp_path uwsgi;
- server {
-  listen %s;
-  include assets.conf;
- }
+ %s
 }
-`, addr))
+`, servers.String()))
 	args := []string{"-p", dir + "/", "-c", "nginx.conf", "-e", "stderr"}
 	if out, err := exec.Command(bin, append(args, "-t")...).CombinedOutput(); err != nil {
 		t.Fatalf("nginx -t: %v %s", err, out)
@@ -108,7 +110,7 @@ func TestNginxServesLocalCopyWhileDownloaderIsStoppedAndRefetchesAfterRemoval(t 
 	images := filepath.Join(dir, "site images")
 	write(t, file, fmt.Sprintf("listen: %s\nsites:\n  shop.local:\n    source: %s\n    exclude: [/media/private/]\n    paths:\n      /media/: %s\n", addr, origin.URL, images))
 	include := runCLI(t, app, "nginx", "--config", file, "shop.local")
-	base := startNginx(t, bin, dir, include)
+	base := startNginxHosts(t, bin, dir, map[string]string{"shop.local": include})
 	url := base + "/media/sub/a%20b.png?v=2"
 	client := http.Client{Timeout: 4 * time.Second}
 	defer client.CloseIdleConnections()
