@@ -12,9 +12,13 @@ import (
 )
 
 type activeConfig struct {
-	handler  http.Handler
-	requests sync.WaitGroup
-	close    func()
+	version     uint64
+	generations map[string]uint64
+	pool        *downloads
+	cfg         Config
+	handler     http.Handler
+	requests    sync.WaitGroup
+	close       func()
 }
 
 type liveHandler struct {
@@ -40,6 +44,9 @@ func (h *liveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *liveHandler) replace(next *activeConfig) {
 	h.mu.Lock()
 	old := h.current
+	if next != nil {
+		next.pool.configure(next.cfg)
+	}
 	h.current = next
 	h.mu.Unlock()
 	// After the swap no new request can acquire the previous roots.
@@ -52,6 +59,10 @@ func (h *liveHandler) replace(next *activeConfig) {
 }
 
 func (h *liveHandler) install(cfg Config, m *monitor) *slog.Logger {
+	return h.installTransport(cfg, m, sourceTransport(cfg))
+}
+
+func (h *liveHandler) installTransport(cfg Config, m *monitor, tr *http.Transport) *slog.Logger {
 	logger := m.logger(cfg)
 	cfg.sharedWarnings(func(msg string) {
 		// Directory conflicts must remain visible even at log_level: error.
@@ -59,14 +70,32 @@ func (h *liveHandler) install(cfg Config, m *monitor) *slog.Logger {
 		warningConfig.LogLevel = "warn"
 		m.logger(warningConfig).Warn(msg)
 	})
-	tr := sourceTransport(cfg)
-	h.replace(&activeConfig{
-		handler: downloadHandler(cfg, tr, m),
-		close: func() {
-			tr.CloseIdleConnections()
-			cfg.close()
-		},
-	})
+
+	h.mu.Lock()
+	old := h.current
+	h.mu.Unlock()
+	next := &activeConfig{cfg: cfg, generations: make(map[string]uint64)}
+	if old == nil {
+		next.pool = newDownloads(cfg)
+	} else {
+		next.pool = old.pool
+		next.version = old.version + 1
+		// A late 404 from an old source must never reach the new site.
+		for host, site := range cfg.Sites {
+			prior, ok := old.cfg.Sites[host]
+			if ok && prior.Source == site.Source && prior.username == site.username && prior.password == site.password {
+				next.generations[host] = old.generations[host]
+			} else {
+				next.generations[host] = next.version
+			}
+		}
+	}
+	next.handler = next.pool.handler(cfg, tr, m, next.generations)
+	next.close = func() {
+		tr.CloseIdleConnections()
+		cfg.close()
+	}
+	h.replace(next)
 	return logger
 }
 

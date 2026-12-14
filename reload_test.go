@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -167,4 +168,128 @@ func TestServeReloadsSitesAndRecoversAfterInvalidConfig(t *testing.T) {
 	if after := stats(); after.Active != 0 || after.Downloads < 2 || after.Sites != 0 {
 		t.Fatal(after)
 	}
+}
+
+func reloadSite(t *testing.T, source http.HandlerFunc) (*liveHandler, string, func(int, string, string)) {
+	t.Helper()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "config.yaml")
+	h := new(liveHandler)
+	m := newMonitor(io.Discard)
+	return h, dir, func(limit int, folder, extra string) {
+		write(t, file, fmt.Sprintf("concurrency: %d\nnot_found_ttl: 1m\nsites:\n  shop.local:\n    source: http://origin.local\n    upload: %s\n%s", limit, filepath.Join(dir, folder), extra))
+		cfg, err := loadConfig(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.installTransport(cfg, m, localTransport(source))
+	}
+}
+
+func TestReloadSharesDownloadsAndResizesLimitWhileQueued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		started := make(chan string, 10)
+		h, dir, install := reloadSite(t, func(w http.ResponseWriter, r *http.Request) {
+			started <- r.URL.Path
+			<-release
+			serveImage(w, r)
+		})
+		defer h.replace(nil)
+		get := func(name string) {
+			go func() {
+				res := serveTestRequest(h, "GET", "/upload/"+name+".png")
+				if res.Code != 200 || res.Body.String() != imageBytes {
+					t.Errorf("%s: %v", name, res)
+				}
+			}()
+			synctest.Wait()
+		}
+		check := func(want int) {
+			synctest.Wait()
+			if len(started) != want {
+				t.Errorf("source calls = %d, want %d", len(started), want)
+			}
+		}
+		install(2, "old", "")
+		get("a")
+		get("b")
+		install(1, "old", "  second.local:\n    source: http://origin.local\n    upload: "+t.TempDir()+"\n")
+		get("a")
+		get("c")
+		check(2)
+		release <- struct{}{}
+		check(2)
+		install(2, "old", "")
+		check(3)
+		get("c")
+		check(3)
+		install(3, "new", "")
+		get("c")
+		check(4)
+		unblock()
+		check(4)
+		close(started)
+		var paths []string
+		for path := range started {
+			paths = append(paths, path)
+		}
+		if strings.Join(paths, ",") != "/upload/a.png,/upload/b.png,/upload/c.png,/upload/c.png" {
+			t.Errorf("source paths: %v", paths)
+		}
+		for _, folder := range []string{"old", "new"} {
+			data, err := os.ReadFile(filepath.Join(dir, folder, "c.png"))
+			if err != nil || string(data) != imageBytes {
+				t.Errorf("%s copy: %v", folder, err)
+			}
+		}
+	})
+}
+
+func TestReloadPreserves404UntilExpiryAndInvalidatesChangedCredentials(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Setenv("TEST_NAME", "user")
+		t.Setenv("TEST_PASSWORD", "secret")
+		calls := 0
+		second := "  second.local:\n    source: http://origin.local\n    upload: " + t.TempDir() + "\n"
+		h, _, install := reloadSite(t, func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(404)
+		})
+		defer h.replace(nil)
+		check := func(want int) {
+			if res := serveTestRequest(h, "GET", "/upload/x.png"); res.Code != 404 || calls != want {
+				t.Errorf("status %d calls %d, want 404 and %d", res.Code, calls, want)
+			}
+		}
+		install(2, "old", "")
+		check(1)
+		time.Sleep(59 * time.Second)
+		install(3, "old", second)
+		check(1)
+		time.Sleep(time.Second)
+		check(2)
+		other := func() {
+			req := httptest.NewRequest("HEAD", "http://second.local/upload/x.png", nil)
+			res := httptest.NewRecorder()
+			h.ServeHTTP(res, req)
+			if res.Code != 404 {
+				t.Error(res.Code)
+			}
+		}
+		other()
+		auth := "    auth: {username: '${TEST_NAME}', password: '${TEST_PASSWORD}'}\n"
+		install(3, "old", auth+second)
+		other()
+		check(4)
+		t.Setenv("TEST_PASSWORD", "rotated")
+		install(3, "old", auth+second)
+		other()
+		check(5)
+		install(3, "old", auth+strings.Replace(second, "origin.local", "origin.local/new", 1))
+		other()
+		check(6)
+	})
 }

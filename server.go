@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -28,9 +29,12 @@ func newServer(cfg Config, transport http.RoundTripper) *http.Server {
 }
 
 func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.Handler {
+	return newDownloads(cfg).handler(cfg, transport, m, nil)
+}
+
+func (pool *downloads) handler(cfg Config, transport http.RoundTripper, m *monitor, generations map[string]uint64) http.Handler {
 	logger := m.logger(cfg)
 	clients := make(map[string]*http.Client)
-	pool := newDownloads(cfg)
 	aliases := make(map[string]string)
 	for name, site := range cfg.Sites {
 		clients[name] = &http.Client{Transport: transport, CheckRedirect: site.checkRedirect}
@@ -57,7 +61,11 @@ func downloadHandler(cfg Config, transport http.RoundTripper, m *monitor) http.H
 		}
 		req.Header.Set("Accept-Encoding", "identity")
 		site.authorize(req)
-		key := requestKey{resourceKey{host, r.URL.Path}, r.Method}
+		key := requestKey{
+			resourceKey: resourceKey{host, generations[host], r.URL.Path},
+			method:      r.Method,
+			destination: filepath.Join(dir.anchor.Name(), dir.relative, name),
+		}
 		result := pool.run(r.Context(), key, site.Timeout, func(ctx context.Context) (loaded downloadResult) {
 			if copy, _, err := dir.openCopy(name); err == nil {
 				copy.Close()

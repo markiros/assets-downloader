@@ -7,10 +7,14 @@ import (
 	"time"
 )
 
-type resourceKey struct{ host, path string }
+type resourceKey struct {
+	host       string
+	generation uint64
+	path       string
+}
 type requestKey struct {
 	resourceKey
-	method string
+	method, destination string
 }
 type pendingDownload struct {
 	done   chan struct{}
@@ -18,21 +22,35 @@ type pendingDownload struct {
 }
 
 type downloads struct {
-	slots       chan struct{}
-	ttl         time.Duration
-	mu          sync.Mutex
-	active      map[requestKey]*pendingDownload
-	missing     map[resourceKey]time.Time
-	nextCleanup time.Time
+	limit, running int
+	available      *sync.Cond
+	ttl            time.Duration
+	mu             sync.Mutex
+	active         map[requestKey]*pendingDownload
+	missing        map[resourceKey]time.Time
+	nextCleanup    time.Time
 }
 
 func newDownloads(cfg Config) *downloads {
-	return &downloads{
-		slots:   make(chan struct{}, cfg.Concurrency),
+	d := &downloads{
+		limit:   cfg.Concurrency,
 		ttl:     cfg.NotFoundTTL,
 		active:  make(map[requestKey]*pendingDownload),
 		missing: make(map[resourceKey]time.Time),
 	}
+	d.available = sync.NewCond(&d.mu)
+	return d
+}
+
+func (d *downloads) configure(cfg Config) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.limit = cfg.Concurrency
+	d.ttl = cfg.NotFoundTTL
+	if d.ttl == 0 {
+		clear(d.missing)
+	}
+	d.available.Broadcast()
 }
 
 // The caller must hold d.mu.
@@ -66,33 +84,37 @@ func (d *downloads) run(ctx context.Context, key requestKey, timeout time.Durati
 	}
 	pending := &pendingDownload{done: make(chan struct{})}
 	d.active[key] = pending
-	d.mu.Unlock()
 
-	// The shared timeout includes the queue and survives the first client disconnecting.
+	// The timeout covers queueing and survives the first client disconnecting.
 	shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	var result downloadResult
-	var cached bool
-	select {
-	case d.slots <- struct{}{}:
-		// Publish the result before the next queued request can take this slot.
-		defer func() { <-d.slots }()
-		d.mu.Lock()
-		cached = d.hasCached404Locked(key.resourceKey, time.Now())
-		d.mu.Unlock()
-		switch {
-		case shared.Err() != nil:
-			result.status = http.StatusGatewayTimeout
-		case cached:
-			result.status = http.StatusNotFound
-		default:
-			result = load(shared)
+	if d.running >= d.limit {
+		stop := context.AfterFunc(shared, func() {
+			d.mu.Lock()
+			d.available.Broadcast()
+			d.mu.Unlock()
+		})
+		defer stop()
+		for d.running >= d.limit && shared.Err() == nil && !d.hasCached404Locked(key.resourceKey, time.Now()) {
+			d.available.Wait()
 		}
-	case <-shared.Done():
-		result.status = http.StatusGatewayTimeout
 	}
-
-	d.mu.Lock()
+	var result downloadResult
+	cached := d.hasCached404Locked(key.resourceKey, time.Now())
+	switch {
+	case shared.Err() != nil:
+		result.status = http.StatusGatewayTimeout
+	case cached:
+		result.status = http.StatusNotFound
+	default:
+		d.running++
+		d.mu.Unlock()
+		result = load(shared)
+		d.mu.Lock()
+		d.running--
+		// Publish the result under the same lock before waiters can proceed.
+		d.available.Broadcast()
+	}
 	if !cached && result.status == http.StatusNotFound && d.ttl > 0 {
 		// Concurrent GET and HEAD share the first unexpired 404.
 		if now := time.Now(); !d.hasCached404Locked(key.resourceKey, now) {

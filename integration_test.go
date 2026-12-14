@@ -162,7 +162,7 @@ func processStats(t *testing.T, addr string) statistics {
 	return stats
 }
 
-func TestServeSharesCopiesAndResetsNegativeCacheOnReload(t *testing.T) {
+func TestServeSharesCopiesAndPreservesNegativeCacheOnReload(t *testing.T) {
 	dir, root, outside := t.TempDir(), t.TempDir(), t.TempDir()
 	linkDirectory(t, outside, filepath.Join(root, "escape"))
 	var missing, downloads atomic.Int32
@@ -270,8 +270,8 @@ sites:
 	}
 	request("GET", "other.local", "shared.png", 200)
 	request("GET", "shop.local", "missing.png", 404)
-	if missing.Load() != 2 {
-		t.Error("reload retained cached 404")
+	if missing.Load() != 1 {
+		t.Error("reload discarded cached 404")
 	}
 	if data, err := os.ReadFile(filepath.Join(root, "shared.png")); err != nil || string(data) != imageBytes {
 		t.Errorf("shared copy: %v", err)
